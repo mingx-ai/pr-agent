@@ -36,7 +36,7 @@ export type Issue = {
 }
 // 以同一个快照渲染列表、图表和详情，避免局部刷新后数据不一致。
 export type Dashboard = {
-  demo:boolean; readonly:boolean; today:string; prs:PR[]; runs:Run[]; issues:Issue[]
+  demo:boolean; readonly:boolean; authenticated:boolean; today:string; prs:PR[]; runs:Run[]; issues:Issue[]
   comments:{id:number; issue_id:number; author:string; body:string; url:string; created_at:string}[]
   history:{id:number; issue_id:number; status:Status; reason:string; created_at:string}[]
   // webhook 投递编号为字符串，与内部自增主键不同。

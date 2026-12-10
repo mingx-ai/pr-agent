@@ -56,7 +56,7 @@ def test_signed_push_fixes_existing_review_without_duplicate_comment(tmp_path, m
                 result = dict(summary="发现风险", issues=[issue], checks=[])
             else:
                 # 如果误发了全量 PR，旧侧删除行不在补丁里，无法核验修复依据。
-                assert item["patch"] == delta
+                assert item["patch"] == delta.replace("\n+", "\n+[1] ")
                 # 复核时仍需提供上轮原文，不能用新代码覆盖历史证据。
                 old, = item["previous"]
                 assert old["snippet"] == before

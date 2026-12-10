@@ -79,6 +79,15 @@ class Run(Base):
     partial = Column(Boolean, default=False)
 
 
+class ReviewBatch(Base):
+    """仅存同一轮已校验的结果，不保存补丁、请求或原始响应。"""
+    __tablename__ = "review_batches"
+    run_id = Column(ForeignKey("review_runs.id"), primary_key=True)
+    position = Column(Integer, primary_key=True)
+    fingerprint = Column(Text, nullable=False)
+    result = Column(JSON, nullable=False)
+
+
 class Issue(Base):
     """讨论是否关闭、模型的证据和最终处理决定分开存储。"""
     __tablename__ = "issues"
