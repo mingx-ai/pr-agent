@@ -1,0 +1,92 @@
+/* 复用概览边框与状态色，顶部标识在待命和忙碌时占用相同空间。 */
+/* 与右栏共用标题基线。只让任务区滚动，心跳与队列始终可见。 */
+.panel.agent-status {container-type:inline-size;display:flex;flex-direction:column;padding:0 21px}
+.agent-top {min-height:60px;border-bottom:1px solid var(--line);padding:10px 0}
+.agent-body {display:grid;flex:1;max-height:178px;overflow:auto}
+.agent-waiting {display:flex;justify-content:center;align-items:center;gap:12px;color:var(--muted);min-height:95px}
+.agent-waiting svg {color:#7991cb}
+.agent-bottom {border-top:1px solid var(--line);padding:11px 0}
+.agent-summary {display:block}
+.agent-top,.agent-line,.agent-meta,.agent-line>span,.agent-meta>span,.agent-steps,.agent-steps li {display:flex;align-items:center;gap:10px}
+.agent-top,.agent-line,.agent-meta {flex-wrap:wrap}
+.agent-icon {position:relative;display:grid;place-items:center;width:36px;height:36px;border-radius:11px;color:var(--accent);background:#e2eaff}
+/* 心跳灯与文本共用连接状态，离线与接口异常时保持灰色。 */
+.agent-icon:after {content:"";position:absolute;right:-1px;bottom:0;width:8px;height:8px;border-radius:50%;background:#8894a6;border:2px solid white}
+[data-live=true] .agent-icon:after {background:#0ba483}
+.agent-summary,.agent-beat,.agent-meta,.agent-line>span,.agent-steps {font-size:13px;color:#586983}
+.agent-beat {margin-left:auto}
+.agent-demo {font-size:12px;color:#6640b3;background:#efeaff;padding:2px 7px;border-radius:5px}
+/* 同时运行的轮次独立成行，避免把不同仓库的进度汇总。 */
+.agent-job {display:flex;flex-direction:column;justify-content:center;min-width:0;padding:16px 0}
+.agent-job+.agent-job {border-top:1px solid var(--line)}
+.agent-line .link {min-width:0;flex:1;gap:9px}
+.agent-line .link>span {color:#26354c}
+/* 仅截断仓库路径，保留用于区分同一仓库不同任务的 PR 编号。 */
+.agent-line .link b {display:flex;gap:4px;min-width:0;max-width:55%;flex-shrink:0}
+/* 详情链接保持清晰，超长标题仅占用剩余空间。 */
+.agent-line .link small {display:flex;gap:4px;align-items:center;white-space:nowrap;color:var(--accent)}
+.agent-line .link svg,.agent-file svg {flex:none}
+/* 路径和标题可任意长。优先保证耗时、批次数与入口可见。 */
+.agent-line .link span,.agent-line .link b,.agent-file span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 保留原生有序列表的语义，视觉序号由各阶段节点显示。 */
+.agent-steps {list-style:none;margin:21px 0;padding:0;gap:0}
+.agent-steps li {gap:6px}
+.agent-steps li:not(:last-child) {flex:1}
+/* 连接线随可用宽度伸缩，当前步骤用序号和文字共同强调。 */
+.agent-steps li:not(:last-child):after {content:"";height:2px;flex:1;background:#e3e9f2;margin:0 14px 0 8px}
+.agent-steps li.passed:after {background:#b1c5ff}
+.agent-steps i {display:grid;place-items:center;background:#eaf0f7;border-radius:50%;height:20px;width:20px;font:600 12px system-ui}
+.agent-steps .passed i {color:#2855cd;background:#dde8ff}
+.agent-steps [aria-current] {color:#264fcb;font-weight:600}
+.agent-steps [aria-current] i {color:white;background:var(--accent)}
+.agent-meta {gap:6px 18px}
+.agent-meta>span,.agent-line>span {gap:6px}
+/* 仅批次使用确定进度，阶段切换不影响进度条的分母。 */
+.agent-meta progress {height:9px;width:95px;accent-color:var(--accent)}
+/* 让省略号落在名称末尾，同时保留文件总数。 */
+.agent-file {min-width:0;max-width:40%;cursor:help;white-space:nowrap}
+.agent-meta code {margin-left:auto}
+/* 失联后保留最后上报的阶段，停掉动效，避免暗示任务仍在推进。 */
+[data-live=false] .agent-job {filter:grayscale(1)}
+@media(prefers-reduced-motion:no-preference){
+  [data-live=true] .agent-steps [aria-current] i {animation:agent-pulse 2s ease-out infinite}
+  @keyframes agent-pulse {from{box-shadow:0 0 0 0 #345cf64a}to{box-shadow:0 0 0 6px #345cf600}}
+}
+/* 侧栏与窗口都会影响卡片宽度，用卡片自身的空间控制折行。 */
+@container (max-width:595px){
+  .agent-top {gap:8px}
+  .agent-steps {margin:15px 0}
+  .agent-steps li {flex:1;flex-direction:column;font-size:12px;white-space:nowrap}
+  .agent-steps li:after {display:none}
+  /* 链接独占一行，优先为仓库与 PR 编号留足宽度。 */
+  .agent-line .link {flex-basis:100%}
+  .agent-meta {gap:6px 12px}
+  .agent-meta progress {width:56px}
+  .agent-file {max-width:28%}
+}
+@container (max-width:430px) {
+  .agent-body {max-height:242px}
+  .agent-beat {flex-basis:100%}
+  .agent-file {max-width:100%;order:1;flex-basis:100%}
+  .agent-line .link {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 8px}
+  .agent-line .link b {max-width:100%}
+  .agent-line .link>span {grid-column:1}
+  .agent-line .link small {grid-column:2;grid-row:1/3;font-size:0;gap:0}
+  .agent-line .link small svg {font-size:16px}
+  .agent-icon {width:29px;height:29px}
+}
+@media(max-width:560px) {
+  .panel.agent-status {padding-inline:13px}
+}
+
+/* 高屏上把步骤名称放在节点下方，进度条占据整行，避免信息挤在卡片中央。 */
+@media (min-width:1600px) and (min-height:1130px) {
+  .agent-job {padding:26px 8px}
+  .agent-steps li {position:relative;flex-direction:column;gap:10px;font-size:15px}
+  .agent-steps li:last-child {flex:1}
+  .agent-steps i {width:34px;height:34px;font-size:15px}
+  .agent-steps li:not(:last-child):after {position:absolute;top:16px;left:calc(50% + 26px);width:calc(100% - 52px);margin:0}
+  .agent-meta {font-size:14px;row-gap:14px}
+  .agent-meta>span:has(progress) {width:100%;gap:16px}
+  .agent-meta progress {flex:1;height:13px}
+}

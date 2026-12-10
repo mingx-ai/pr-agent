@@ -1,0 +1,13 @@
+.env
+.venv/
+*.pem
+*.db*
+__pycache__/
+.pytest_cache/
+web/node_modules/
+web/dist/
+celerybeat-schedule*
+.DS_Store
+
+/mr-agent.zip
+/pr-agent.zip

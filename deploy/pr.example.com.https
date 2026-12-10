@@ -1,0 +1,37 @@
+# 保护公网管理入口，Webhook 不与看板轮询共用限流配额。
+limit_req_zone $binary_remote_addr zone=pr_dashboard:10m rate=10r/s;
+server {
+    listen 443 ssl;
+    server_name pr.example.com;
+    ssl_certificate /etc/letsencrypt/live/pr.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/pr.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    location = /webhook {
+        if ($request_method != POST) { return 405; }
+        # GitHub 的事件上限为 25 MB，保留请求原始字节供 API 验签。
+        client_max_body_size 25m;
+        proxy_pass http://127.0.0.1:18472/webhook;
+        proxy_set_header Host pr.example.com;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header Authorization "";
+        proxy_set_header Cookie "";
+    }
+    # 只读页面及管理接口共用同源 HTTPS，身份与权限由 FastAPI 验证。
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options DENY always;
+    add_header Referrer-Policy no-referrer always;
+    add_header X-Robots-Tag "noindex, nofollow" always;
+    add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
+    location = /health { return 404; }
+    location / {
+        limit_req zone=pr_dashboard burst=40 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:18472;
+        proxy_set_header Host pr.example.com;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header Authorization $http_authorization;
+    }
+}

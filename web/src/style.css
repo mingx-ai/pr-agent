@@ -1,0 +1,297 @@
+/* 页面颜色与 Ant Design 的表格、弹层保持一致。 */
+/* 主内容和侧栏共用宽度变量，避免折叠导航后留下空白。 */
+:root {
+  font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  color:#17223a; background:#f5f7fb; font-variant-numeric:tabular-nums;
+  --line:#e4e9f1; --muted:#65738a; --accent:#345cf6; --rail:212px; --gutter:clamp(20px,2.45vw,44px);
+}
+* {box-sizing:border-box}
+button {cursor:pointer;border:0;padding:0;background:none;color:inherit;font:inherit;text-align:left}
+/* 仅键盘聚焦保留轮廓，鼠标悬停不改变布局。 */
+button:focus-visible,[tabindex]:focus-visible {outline:3px solid #7392ff;outline-offset:2px}
+h1,h2,h3,p {margin:0}
+h1 {font-size:24px;letter-spacing:-.5px}
+h2 {font-size:17px;line-height:1.5}
+h3 {font-size:15px;margin:22px 0 10px}
+.muted,.date,small {color:var(--muted);font-size:13px}
+.row,.heading,.link,header,nav button,.brand,footer,.filters,.pr-cell,.legend,.legend span,.risks,.slices button {display:flex;align-items:center;gap:10px}
+.row,.filters {flex-wrap:wrap}
+.spacer {flex:1}
+.link {display:inline-flex;color:var(--accent);gap:5px;overflow-wrap:anywhere}
+/* 提交标题可能只有一段连续英文，允许在任意字符处换行。 */
+.text-button {font-weight:550;line-height:1.5;overflow-wrap:anywhere}
+.link:hover,.text-button:hover {color:#2348da;text-decoration:underline}
+
+/* 导航单独滚动，避免矮屏幕底部遮住日志入口。 */
+aside {position:fixed;inset:0 auto 0 0;width:var(--rail);background:#121e36;color:white;display:flex;flex-direction:column;padding:0 14px;overflow:auto}
+.brand {height:88px;flex-shrink:0;padding-left:12px;font-weight:700;font-size:22px;letter-spacing:-.6px}
+.brand img {width:36px}
+nav {margin-top:18px}
+nav button {width:100%;height:46px;padding:0 15px;gap:13px;margin-bottom:7px;color:#bac5da;border-radius:8px;font-size:15px;white-space:nowrap}
+nav button:hover {background:#223251;color:white}
+/* 选中态由语义属性驱动，读屏与高亮不会出现两个不同的当前页。 */
+nav button[aria-current] {color:white;background:#365ef5;font-weight:550}
+/* 角标使用最小宽度而不是固定圆形，允许三位及以上计数。 */
+nav small {margin-left:auto;min-width:22px;text-align:center;border-radius:6px;color:#fff;background:#ffffff21;font-size:12px}
+/* 剩余空间交给顶部外边距，窗口变矮时页脚自然跟随菜单。 */
+footer {margin-top:auto;border-top:1px solid #ffffff20;color:#c4cde1;padding:22px 14px}
+/* 块级主区自动占满侧栏之外的空间，两侧只留相同的内边距。 */
+main {margin-left:var(--rail);padding:0 var(--gutter) 40px}
+header {min-height:93px;gap:12px}
+.date {margin-right:8px}
+/* 访客标识跟随页面标题，窄屏换行时仍保留管理入口。 */
+.viewer {font-size:12px;color:var(--muted);white-space:nowrap}
+header>.link {font-size:13px;white-space:nowrap}
+.demo {background:#e8eeff;color:#3154bb;padding:3px 9px;font-size:12px;border-radius:5px;white-space:nowrap}
+/* 长仓库名由选择器省略，展开菜单仍可切换仓库。 */
+.repo-select {width:190px}
+.repo-select .ant-select-selection-placeholder,.filters .ant-select-selection-placeholder {color:#52627b!important}
+
+/* 数值采用等宽数字，六项按今日活动与存量问题分组。 */
+/* 网格项默认的最小内容宽度会导致长标题把相邻图表挤出视口。 */
+.panel {border:1px solid var(--line);background:white;border-radius:13px;box-shadow:0 2px 4px #20305003;min-width:0}
+.metrics,.charts {display:grid;gap:16px}
+.metrics {grid-template-columns:repeat(6,minmax(0,1fr));gap:12px}
+.metric {position:relative;padding:19px 17px 15px;font-size:14px;font-weight:500;color:#56647a;white-space:nowrap}
+/* 数字使用独立行高，避免系统中西文字体的基线差异改变卡片高度。 */
+.metric strong,.ring strong {font-size:32px;line-height:1.2;font-weight:650;display:block;color:#14223b;letter-spacing:-1px}
+.metric strong {margin-top:13px}
+/* 图标靠右放在数值行，标题保留完整行宽。 */
+.symbol {position:absolute;right:15px;bottom:18px;border-radius:10px;width:34px;height:34px;display:grid;place-items:center;color:#4266f4;background:#edf2ff}
+.metric:nth-child(2) .symbol {color:#7857db;background:#f2edff}
+.metric:nth-child(3) .symbol {color:#1487bc;background:#e8f7fe}
+.metric:nth-child(4) .symbol {color:#e88915;background:#fff5df}
+.metric:nth-child(5) .symbol {color:#e84b62;background:#ffedf0}
+.metric:nth-child(6) .symbol {color:#0b9e7c;background:#e3f8f2}
+button.metric:hover {border-color:#a6baff}
+.charts {grid-template-columns:1.65fr 1fr;margin:18px 0}
+/* 两个图表以相同外高对齐，图内标题与范围选择共用一行。 */
+.chart-panel {padding:20px 22px;height:309px}
+.heading {justify-content:space-between;min-height:36px}
+.legend {gap:20px;font-size:12px;color:#516077;margin-top:8px}
+.legend span {gap:7px}
+.legend i,.slices i,.day i {width:9px;height:9px;border-radius:50%}
+.blue {background:#446bff}
+.teal {background:#13b6a2}
+
+/* 日期标签绘制在坐标系外，折线和热点共享同一块绘图区。 */
+.plot {position:relative;height:162px;margin:22px 18px 0 32px;font-size:12px;color:var(--muted)}
+.plot svg,.gridline,.day {position:absolute;width:100%}
+.plot svg,.day {height:100%}
+.gridline {border-bottom:1px dashed var(--line)}
+/* 纵轴刻度右对齐到绘图区外，虚线穿过数字的垂直中心。 */
+.gridline span {position:absolute;right:calc(100% + 12px);transform:translateY(-50%)}
+/* 热点以数据点为中心，横向各覆盖半个时间步长。 */
+.day {transform:translateX(-50%);cursor:crosshair}
+/* 标签和数据点均以自身中心对齐同一日期。 */
+.day span,.day i {position:absolute;left:50%;transform:translate(-50%,-50%)}
+.day i {border:2px solid white}
+.day span {top:calc(100% + 22px)}
+.day:hover i,.day:focus-visible i {box-shadow:0 0 0 4px #5476ff25}
+/* 悬停引导线连接同一天的两个读数，不改变图表尺寸。 */
+.day:hover:before {content:"";position:absolute;left:50%;height:100%;border-left:1px dashed #b5c5ee}
+.risks {justify-content:space-evenly;height:calc(100% - 36px);gap:clamp(14px,2vw,36px)}
+/* 保持正圆；实际扇区由问题数量动态生成。 */
+.ring {width:49%;max-width:175px;aspect-ratio:1;border-radius:50%;display:grid;place-items:center}
+/* 内层覆盖色与面板一致，中心总数可被读屏直接读取。 */
+.ring div {border-radius:50%;background:white;width:73%;height:73%;display:grid;place-content:center;text-align:center;color:var(--muted);font-size:13px}
+.slices {flex:1;max-width:190px;min-width:128px}
+.slices button {padding:8px 0;width:100%;font-size:13px}
+.slices button:hover {color:var(--accent)}
+/* 数量和比例分列右对齐，读者可以纵向比较四个等级。 */
+.slices b {margin-left:auto;font-size:15px}
+.slices span {color:var(--muted);width:36px;text-align:right}
+
+/* 数据概览之后并排展示运行情况与最近活动。两列都允许长内容收缩。 */
+.overview-bottom {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.recent {overflow:hidden;container-type:inline-size}
+.recent .heading {padding:17px 21px;border-bottom:1px solid var(--line)}
+/* 与左侧对齐三行高度。其余最近记录可滚动查看，完整列表入口保持可见。 */
+.recent-rows {max-height:222px;overflow:auto}
+.recent-rows p {padding:32px;text-align:center}
+.recent-pr {display:flex;align-items:center;width:100%;height:74px;padding:0 21px;gap:12px}
+.recent-pr+.recent-pr {border-top:1px solid var(--line)}
+.recent-pr:hover,.recent-pr:focus-visible {background:#f6f9ff}
+.recent-pr:focus-visible {outline-offset:-3px}
+.recent-info {min-width:0;flex:1}
+.recent-info strong,.recent-pr small {display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.recent-info strong {font-weight:550}
+.recent-pr small {font-size:12px;margin-top:3px}
+.recent-count {text-align:right}
+.recent-count small b {font-weight:500}
+.recent-pr time {margin-left:9px;white-space:nowrap}
+/* 实际卡片宽度决定信息换行，不依赖侧栏宽度和浏览器缩放。 */
+@container (max-width:620px) {
+  .recent-pr {display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:2px 9px;padding:8px 14px}
+  .recent-pr svg {grid-row:1 / 3;align-self:start}
+  .recent-info,.recent-count {display:contents}
+  .recent-info strong,.recent-info small {grid-column:2}
+  .recent-info small,.recent-count small {grid-row:2;margin:0}
+  .recent-count .pill {grid-row:1;grid-column:3;justify-self:end}
+  .recent-pr time {display:none}
+}
+@container (max-width:445px) {
+  .recent-pr {height:auto;min-height:86px}
+  .recent-info small,.recent-count small {grid-column:2 / 4;text-align:left}
+  .recent-count small {grid-row:3}
+  .recent-rows {max-height:270px}
+}
+@media(max-width:1210px) {
+  .overview-bottom {grid-template-columns:minmax(0,1fr);gap:14px}
+}
+.list {overflow:hidden}
+/* 压缩只应用于主表，详情抽屉中的控件维持默认尺寸。 */
+.list .ant-table-thead>tr>th {font-size:13px;padding-block:12px;font-weight:500}
+.list .ant-table-tbody>tr>td {padding-block:13px;overflow-wrap:anywhere}
+.list .ant-table-cell:first-child {padding-left:22px}
+.list .ant-pagination {margin-right:18px!important}
+.list small {display:block;font-size:12px;margin-top:3px;overflow-wrap:anywhere}
+.list .pr-cell {align-items:flex-start;gap:12px}
+/* 长标题换行时图标仍锚定在首行。 */
+.pr-cell svg {flex:none;margin-top:2px;color:#778196}
+.pr-cell .open {color:#11936d}
+.pr-cell .merged {color:#8153da}
+.pr-cell .closed,.error {color:#ca3448}
+.filters {padding:18px}
+.filters .ant-input-affix-wrapper {width:270px}
+.filters .ant-select {width:118px}
+.filters .muted {margin-left:auto}
+/* 状态既有文字又有颜色，无须依赖颜色来辨认处理阶段。 */
+.pill {display:inline-flex;align-items:center;gap:6px;font-size:12px;padding:3px 9px;white-space:nowrap;border-radius:6px;background:#eff2f6;color:#596980}
+.pill:before {content:"";width:6px;height:6px;background:currentColor;border-radius:50%}
+.pill.open,.pill.completed,.pill.fixed {background:#e6f8f1;color:#087456}
+.pill.running,.pill.low {color:#2757cc;background:#eaf2ff}
+.pill.merged,.pill.accepted {background:#f2eeff;color:#7445bb}
+.pill.failed,.pill.critical {background:#ffedf1;color:#c42645}
+.pill.partial,.pill.high,.pill.pending,.pill.queued,.pill.medium {background:#fff4df;color:#9f5800}
+.pill.high {background:#ffede5;color:#b9410c}
+.warn {color:#c96612}
+
+/* 原样保留审查文本中的换行；长 URL 和代码不撑开抽屉。 */
+.ant-drawer-body {overflow-wrap:anywhere}
+.ant-drawer-body p {white-space:pre-wrap;margin:10px 0;line-height:1.75}
+article {padding:16px 0;border-bottom:1px solid var(--line)}
+article .text-button {flex:1}
+summary {cursor:pointer;color:var(--accent);margin-bottom:10px}
+pre,.decision {white-space:pre-wrap;padding:16px;background:#f4f7fb;border-radius:10px;border:0}
+.decision {margin:20px 0}
+.decision h3 {margin-top:0}
+/* 处理状态与提交按钮两端对齐，窄屏可自动换行。 */
+.decision .row {justify-content:space-between;margin:12px 0 0}
+.decision .ant-select {width:140px}
+.issue-title {margin:18px 0 8px}
+.ant-timeline {margin-top:19px}
+
+/* 平板将指标重排为两行，每行保留一组完整的业务口径。 */
+@media(max-width:1200px){
+  :root{--rail:178px}
+  nav button {gap:9px;padding:0 10px;font-size:14px}
+  .brand {font-size:19px;padding-left:7px}
+  .metrics {grid-template-columns:repeat(3,minmax(0,1fr))}
+  .metric {padding:13px 16px}
+  .metric strong {font-size:28px;margin-top:5px}
+  .symbol {bottom:15px}
+  .charts {grid-template-columns:1.4fr 1fr}
+  .chart-panel {padding:18px 16px}
+  .risks {gap:12px}
+}
+/* 平板改用顶部导航，避免侧栏占用表格横向空间。 */
+@media(max-width:990px){
+  :root{--rail:0px}
+  aside {position:static;flex-direction:row;align-items:center;width:100%;padding:0 18px;gap:20px}
+  .brand {height:68px}
+  nav {margin:0;display:flex;gap:3px}
+  nav button {margin:0;height:42px;width:auto}
+  nav small,footer,.date {display:none}
+  header {min-height:78px}
+}
+/* 趋势与风险改为纵向排列，为日期刻度保留可读宽度。 */
+@media(max-width:950px){
+  aside {display:block;padding:0}
+  .brand {height:58px;padding:0 18px}
+  .brand img {width:30px}
+  nav {padding:0 10px 10px;overflow:auto}
+  nav button {flex:1;justify-content:center;padding:0 6px;gap:5px}
+  .charts {grid-template-columns:1fr}
+  .risks {gap:32px;justify-content:center}
+  .ring {max-width:160px}
+  .chart-panel:last-child {height:260px}
+}
+/* 七个入口在平板窄屏改用上下排列，保留最后一项系统配置。 */
+@media(max-width:735px){
+  nav {gap:0;padding:0 5px 7px}
+  nav button {flex-direction:column;gap:2px;font-size:12px;height:54px;padding:0 4px}
+}
+/* 手机分两行展示全部菜单，避免必须横向滑动才能发现系统配置。 */
+@media(max-width:465px){
+  nav {display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}
+  nav button {width:100%}
+}
+/* 手机将演示标记移入品牌栏，仓库选择和刷新仍与标题同排。 */
+@media(max-width:560px){
+  :root {--gutter:13px}
+  header {flex-wrap:wrap;gap:9px;padding:16px 0}
+  h1 {font-size:20px}
+  .demo {position:absolute;right:16px;top:18px;color:#cedbff;background:#ffffff12}
+  .repo-select {width:136px}
+  .metrics {grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+  .metric {font-size:13px;padding:12px 14px}
+  .metric strong {font-size:26px}
+  .symbol {width:30px;height:30px;bottom:12px}
+  .charts {margin:12px 0;gap:12px}
+  .plot {font-size:10px;margin-left:20px;margin-right:13px}
+/* 限制首尾热点外溢，避免整个页面出现横向滚动条。 */
+  .plot .day {max-width:34px}
+  .plot .day i {height:7px;width:7px;border-width:1px}
+  .gridline span {right:calc(100% + 6px)}
+  .risks {gap:16px}
+  .ring {width:45%}
+  .filters .ant-input-affix-wrapper {width:100%}
+  .filters .ant-select {flex:1;min-width:112px}
+  .recent .heading {padding:15px}
+  .chart-panel {padding-inline:14px}
+}
+/* 保留组件动画结束事件，兼顾对减少动态效果的偏好。 */
+@media(prefers-reduced-motion:reduce){
+  *,*:before,*:after {transition:none!important;animation-duration:.01ms!important}
+}
+/* PR 处于开放状态是正常情况，问题待处理则需要提醒。 */
+.decision-state.open {background:#fff4df;color:#9f5800}
+
+/* 桌面概览按可用高度分配两排面板。短屏沿用自然页面滚动，避免挤压图表。 */
+@media (min-width:1211px) and (min-height:870px) {
+  main:has(> .overview-bottom) {
+    display:grid;
+    height:100dvh;
+    padding-bottom:var(--gutter);
+    grid-template-columns:minmax(0,1fr);
+    grid-template-rows:auto auto minmax(345px,1.1fr) minmax(285px,1fr);
+  }
+  /* 绘图区随卡片缩放，坐标轴标签保留下方空间。 */
+  .chart-panel {height:auto;min-height:0;display:flex;flex-direction:column}
+  .chart-panel .plot {height:auto;flex:1;margin-bottom:38px}
+  .risks {flex:1;min-height:0;container-type:size}
+  .ring {width:min(47%,84cqh);max-width:none}
+  .slices {max-width:clamp(190px,11vw,285px)}
+  .slices button {padding-block:clamp(8px,1.2vh,21px)}
+  /* 只在卡片内部滚动，多任务和长列表不能把底边撑出视口。 */
+  .overview-bottom {grid-template-rows:minmax(0,1fr)}
+  .recent {display:flex;flex-direction:column}
+  .recent .heading {flex:none}
+  .recent-rows,.overview-bottom .agent-body {flex:1;min-height:0;max-height:none}
+  .recent-rows {display:flex;flex-direction:column}
+  .recent-pr {flex:1 0 70px;max-height:100px}
+  .agent-waiting {flex-direction:column}
+  .agent-waiting svg {width:clamp(38px,5vh,66px);height:auto}
+  .overview-bottom .agent-steps {margin-block:clamp(20px,2.4vh,44px)}
+}
+/* 大显示器上的字号、间距和图标同步放大，保留原先的六列与双栏比例。 */
+@media (min-width:1800px) and (min-height:1050px) {
+  .metric {font-size:16px;padding:24px}
+  .metric strong,.ring strong {font-size:38px}
+  .symbol {width:42px;height:42px;right:24px;bottom:24px}
+  .chart-panel {padding:24px 28px}
+  .overview-bottom h2,.chart-panel h2 {font-size:19px}
+  .legend,.plot,.recent-pr small,.slices button,.agent-meta,.agent-steps {font-size:14px}
+  .recent-pr,.agent-line .link {font-size:16px}
+}
