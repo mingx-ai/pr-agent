@@ -1,5 +1,6 @@
 """按 GitHub 统一差异审查代码。只向模型发文本，不执行仓库内容。"""
 
+from hashlib import sha256
 from ipaddress import ip_address
 import json
 import os
@@ -191,71 +192,162 @@ def check_model(config: dict) -> str:
     return "连接成功，模型已返回有效的 JSON 对话结果"
 
 
-def _ask(content, rules, *, config=None, usage=None):
+class ReplyError(ValueError):
+    """可重试的回复格式错误。只允许使用固定文本，不能拼接上游响应。"""
+
+
+def _ask(content, rules, *, config=None, usage=None, retry_reason=""):
     # 管理员规则属于审查依据。仓库文本仍单独放在 user 消息，不能改变输出协议。
     prompt = PROMPT
+    if retry_reason:
+        # 只反馈本地校验原因，绝不把上一轮模型原文拼进系统指令。
+        prompt += f"\n上次输出未通过校验（{retry_reason}）。请精简描述，按协议返回完整 JSON。"
     if rules:
         prompt += ("\n按以下团队规范逐条审查本批变更。每条命中在描述中注明规范标题，"
                    "rule 使用 team-加规范数字 ID。必须继续遵守上述 JSON 格式、定位和证据要求。\n"
                    + json.dumps(rules, ensure_ascii=False))
-    body = _completion([{"role": "system", "content": prompt}, {"role": "user", "content": content}],
-                       config, 90)
+    try:
+        body = _completion([{"role": "system", "content": prompt}, {"role": "user", "content": content}],
+                           config, 90)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise ReplyError("模型接口响应不是有效 JSON") from None
+    if not isinstance(body, dict):
+        raise ReplyError("模型接口响应不是 JSON 对象")
     # 部分兼容接口不报告用量，缺省时不编造估计值。
-    tokens = (body.get("usage") or {}).get("total_tokens", 0)
+    stats = body.get("usage")
+    if stats is not None and not isinstance(stats, dict):
+        raise ReplyError("usage 格式错误")
+    tokens = (stats or {}).get("total_tokens", 0)
     if type(tokens) is not int or tokens < 0:
-        raise ValueError
+        raise ReplyError("usage.total_tokens 格式错误")
     # 计费发生在结果校验前，截断或不合规的输出也可能产生实际用量。
     if usage and tokens:
         usage(tokens)
-    choice = body["choices"][0]
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ReplyError("缺少有效的 choices[0]")
+    choice = choices[0]
     # 被截断的回复即使能解析成 JSON 也不能当成成功。
+    if choice.get("finish_reason") == "length":
+        raise ReplyError("模型输出达到长度上限，回复被截断")
     if choice.get("finish_reason", "stop") != "stop":
-        raise ValueError
-    return json.loads(choice["message"]["content"]), tokens
+        raise ReplyError("模型未正常结束（finish_reason）")
+    message = choice.get("message")
+    if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+        raise ReplyError("缺少有效的 message.content")
+    try:
+        return json.loads(message["content"]), tokens
+    except (ValueError, RecursionError):
+        raise ReplyError("message.content 不是有效 JSON") from None
+
+
+def _storable(text):
+    # PostgreSQL 不接受 NUL 或孤立代理码，不能让单条异常文本拖垮整批写入。
+    return isinstance(text, str) and not re.search(r"[\x00\ud800-\udfff]", text)
+
+
+def _issue_error(issue, lines):
+    # 原因只引用协议定义的字段，避免将模型提供的路径或源码带入日志。
+    if not isinstance(issue, dict):
+        return "不是 JSON 对象"
+    fields = ("path", "snippet", "title", "description", "suggestion", "rule")
+    for key in fields:
+        if not _storable(issue.get(key)) or not issue[key].strip():
+            return f"{key} 缺失或文本无效"
+    if issue["path"] not in lines:
+        return "path 不属于本批"
+    # Python 的 bool 也是 int 的子类，不能让 true 命中第一行。
+    line = issue.get("line")
+    if type(line) is not int or line < 1 or line not in lines[issue["path"]]:
+        return "line 不是可评论的新增行"
+    if lines[issue["path"]][line] != issue["snippet"].strip():
+        return "snippet 与指定行原文不符"
+    if issue.get("severity") not in ("critical", "high", "medium", "low"):
+        return "severity 无效"
+    if issue.get("type") not in ("security", "bug", "performance", "quality"):
+        return "type 无效"
+    # 禁止外部回复设置数据库主键或处理状态。
+    if set(issue) != {*fields, "line", "severity", "type"}:
+        return "包含未允许的字段"
 
 
 def _validate(reply, lines, proofs):
-    """先校验整批，再允许调用方发布。绝不采信模型提供的任意路径或历史 ID。"""
-    issues, checks, summary = reply["issues"], reply["checks"], reply["summary"]
-    if not isinstance(issues, list) or not isinstance(checks, list) or not isinstance(summary, str):
-        raise ValueError
-    for issue in issues:
-        # 字段缺失、空字符串和错误枚举均会中止当前审查。
-        fields = ("path", "snippet", "title", "description", "suggestion", "rule")
-        if not all(isinstance(issue[k], str) and issue[k].strip() for k in fields):
-            raise ValueError
-        # 证据只能来自实际新增行，禁止在整份补丁里做模糊子串查询。
-        # Python 的 bool 也是 int 的子类，不能让 true 命中第一行。
-        line = issue["line"]
-        if type(line) is not int or line < 1 or lines[issue["path"]][line] != issue["snippet"].strip():
-            raise ValueError
-        if issue["severity"] not in ("critical", "high", "medium", "low") or issue["type"] not in (
-                "security", "bug", "performance", "quality"):
-            raise ValueError
-        # 仅透传允许的字段，防止外部回复设置数据库主键或处理状态。
-        if set(issue) != {*fields, "line", "severity", "type"}:
-            raise ValueError
+    """整批结构错误需重新请求，单项错误只过滤该项并标记覆盖不完整。"""
+    if not isinstance(reply, dict):
+        raise ReplyError("审查结果不是 JSON 对象")
+    for key, kind in (("issues", list), ("checks", list), ("summary", str)):
+        if not isinstance(reply.get(key), kind):
+            raise ReplyError(f"{key} 缺失或类型错误")
+    if not _storable(reply["summary"]):
+        raise ReplyError("summary 包含无效字符")
+    issues, verified, warnings = [], [], []
+    for pos, issue in enumerate(reply["issues"], 1):
+        error = _issue_error(issue, lines)
+        if error:
+            warnings.append(f"问题 #{pos}：{error}")
+        else:
+            issues.append(issue)
 
-    verified = []
-    for check in checks:
-        ident, verdict, reason = check["id"], check["verdict"], check["reason"]
-        if type(ident) is not int or verdict not in ("fixed", "open", "unknown"):
-            raise ValueError
-        if not isinstance(reason, str) or not reason.strip():
-            raise ValueError
-        # pop 同时拒绝重复复核和跨批次 ID。缺少修复证据时保留待核实状态。
-        allowed = proofs.pop(ident)
-        if verdict == "fixed" and check.get("evidence", "").strip() not in allowed:
+    # 只有有效复核才占用 ID，防止前一条格式错误阻断后续合法结论。
+    pending = proofs.copy()
+    for pos, check in enumerate(reply["checks"], 1):
+        prefix = f"复核 #{pos}："
+        if not isinstance(check, dict):
+            warnings.append(prefix + "不是 JSON 对象")
+            continue
+        ident, verdict, reason = check.get("id"), check.get("verdict"), check.get("reason")
+        if type(ident) is not int or ident not in pending:
+            warnings.append(prefix + "id 重复或不属于本批")
+            continue
+        if verdict not in ("fixed", "open", "unknown"):
+            warnings.append(prefix + "verdict 无效")
+            continue
+        if not _storable(reason) or not reason.strip():
+            warnings.append(prefix + "reason 缺失或文本无效")
+            continue
+        allowed = pending.pop(ident)
+        evidence = check.get("evidence")
+        if verdict == "fixed" and (not isinstance(evidence, str) or evidence.strip() not in allowed):
             verdict, reason = "unknown", "未能在原问题所在变更块核实修复证据"
+            warnings.append(prefix + "evidence 未通过校验")
         # 原始证据仅用于比对，不允许模型附带字段覆盖处理状态。
         verified.append(dict(id=ident, verdict=verdict, reason=reason))
     # 遗漏复核不能静默记为已修复。
-    verified.extend(dict(id=i, verdict="unknown", reason="模型未返回复核结论") for i in proofs)
-    return issues, verified, summary
+    verified.extend(dict(id=i, verdict="unknown", reason="模型未返回复核结论") for i in pending)
+    return issues, verified, reply["summary"], warnings
+
+
+class BatchError(RuntimeError):
+    """可安全显示在管理员审查记录中的批次错误。"""
+
+
+def _review_batch(content, rules, config, usage, lines, evidence, label):
+    # 只有输出不合规时多请求一次。鉴权、网络和配置问题直接报告，避免重复计费。
+    reason = ""
+    for attempt in range(2):
+        try:
+            reply, _ = _ask(content, rules, config=config, usage=usage, retry_reason=reason)
+            found, checks, summary, warnings = _validate(reply, lines, evidence)
+            if attempt:
+                summary = f"{label}重试成功（{reason}）\n" + summary
+            if warnings:
+                summary = f"{label}过滤 {len(warnings)} 条不合规结果：" + "；".join(warnings[:3]) + "\n" + summary
+            return dict(issues=found, checks=checks, summary=summary, partial=bool(warnings))
+        except ReplyError as exc:
+            reason = str(exc)
+        except httpx.HTTPStatusError as exc:
+            raise BatchError(f"{label}模型服务返回 HTTP {exc.response.status_code}") from None
+        except httpx.TimeoutException:
+            raise BatchError(f"{label}模型请求超时") from None
+        except httpx.HTTPError:
+            raise BatchError(f"{label}模型连接失败") from None
+        except (ValueError, RuntimeError):
+            raise BatchError(f"{label}请检查模型配置和服务地址") from None
+    raise BatchError(f"{label}重试 1 次后仍失败：{reason}") from None
 
 
 def review(files: list[dict], previous: list[dict], delta: list[dict] | None, *,
-           rules=(), progress=None, config=None, usage=None) -> dict:
+           rules=(), progress=None, config=None, usage=None, checkpoint=None) -> dict:
     """首次审查使用 PR，增量审查只发送上次审查以来的差异。"""
     # None 表示从基线全量扫描，空数组则表明已比较且无差异。
     current = {f["filename"]: f for f in files}
@@ -332,21 +424,34 @@ def review(files: list[dict], previous: list[dict], delta: list[dict] | None, *,
 
     issues, checks, summaries = [], [], []
     tokens = 0
-    # 全部批次成功后才返回结果，避免半途失败的任务被误记为完整审查。
+
+    def account(count):
+        # 失败回复同样可能产生用量，复用断点时则不再累计。
+        nonlocal tokens
+        tokens += count
+        if usage:
+            usage(count)
+
     for completed, (items, lines, evidence) in enumerate(batches):
-        # 完成数只计算已收到并验证响应的批次，首批请求发出时仍为零。
         if progress:
             progress(completed, len(batches), list(lines))
-        try:
-            reply, used = _ask("[" + ",".join(items) + "]", rules, config=config, usage=usage)
-            found, verified, summary = _validate(reply, lines, evidence)
-        except (KeyError, ValueError, TypeError, IndexError, AttributeError, httpx.HTTPError):
-            # 不把上游返回的源代码、密钥和错误详情写入应用日志。
-            raise RuntimeError("模型请求失败或审查结果未通过校验") from None
-        issues.extend(found)
-        checks.extend(verified)
-        summaries.append(summary)
-        tokens += used
+        content = "[" + ",".join(items) + "]"
+        result = None
+        if checkpoint:
+            # 只对输入和模型身份取摘要，凭据不参与持久化。增量与全量的修复证据不同。
+            identity = [(config or {}).get(k, os.getenv("AI_" + k.upper())) for k in ("base_url", "model")]
+            inputs = [PROMPT, rules, identity, delta is None, content]
+            fingerprint = sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+            result = checkpoint(completed, fingerprint)
+        if result is None:
+            label = f"第 {completed + 1}/{len(batches)} 批"
+            result = _review_batch(content, rules, config, account, lines, evidence, label)
+            if checkpoint:
+                checkpoint(completed, fingerprint, result)
+        issues.extend(result["issues"])
+        checks.extend(result["checks"])
+        summaries.append(result["summary"])
+        partial |= result["partial"]
     # 未调用模型的空变更不消耗令牌，覆盖情况由 partial 单独表示。
     return dict(issues=issues, checks=checks, summary="\n".join(summaries) or "无可审查的新增行",
                 partial=partial, tokens=tokens)

@@ -62,12 +62,14 @@ def test_full_review(model):
     # 模型不能伪造位置、证据、类型，也不能把布尔值当作行号。
     {"line": 1, "snippet": "keep"}, {"line": True}, {"path": "b.py"},
     {"snippet": "safe"}, {"type": "fake"}, {"severity": "normal"}, {"rule": ""},
+    {"title": "NUL\0"}, {"description": "\ud800"}, {"id": 123},
 ])
-def test_invalid_issue_fails_closed(model, change):
-    # 每次只改一个字段，非法输出不能退化为一份空报告。
-    model[0]["issues"] = [dict(ISSUE, **change)]
-    with pytest.raises(RuntimeError):
-        reviewer.review([FILE], [], None)
+def test_invalid_issue_is_filtered(model, change):
+    # 同批有效结果必须保留，过滤后不能标记为完整审查。
+    model[0]["issues"] = [dict(ISSUE, **change), ISSUE]
+    result = reviewer.review([FILE], [], None)
+    assert result["partial"] and result["issues"] == [ISSUE]
+    assert len(model[1]) == 1
 
 
 def test_incremental_intersection(model):
@@ -80,8 +82,8 @@ def test_incremental_intersection(model):
     # 两组坐标均有真实的代码原文，但分别缺少一种差异的支持。
     for line, snippet in [(2, "first"), (7, "reverted")]:
         model[0]["issues"] = [dict(ISSUE, line=line, snippet=snippet)]
-        with pytest.raises(RuntimeError):
-            reviewer.review([FILE], [], [delta])
+        result = reviewer.review([FILE], [], [delta])
+        assert result["partial"] and not result["issues"]
 
 
 def test_reverted_pr_still_has_fix_evidence(model):
@@ -132,10 +134,10 @@ def test_batches_count_tokens_and_limit_work(model):
 
 
 def test_malformed_result_cannot_be_a_clean_review(model):
-    # 缺失必填字段或返回了本批以外的问题 ID 时中止本轮。
+    # 跨批 ID 必须丢弃，不能关闭另一个批次的问题。
     model[0]["checks"] = [FIX]
-    with pytest.raises(RuntimeError):
-        reviewer.review([FILE], [], None)
+    result = reviewer.review([FILE], [], None)
+    assert result["partial"] and not result["checks"]
     # 空对象是合法 JSON，但不满足审查输出的约定。
     model[0].clear()
     with pytest.raises(RuntimeError):
@@ -248,3 +250,40 @@ def test_renamed_file_does_not_attach_issue_to_recreated_path(model):
     assert result["checks"][0]["verdict"] == "fixed"
     # 除了结果正确，还需确保发送给模型的历史归属唯一。
     assert [len(f["previous"]) for f in json.loads(model[1][0])] == [1, 0]
+
+
+def test_validation_warnings_do_not_echo_model_data():
+    # 无效复核不消耗 ID；后续有效复核仍可用，重复项不能覆盖它。
+    reply = dict(issues=[None, dict(ISSUE, snippet="untrusted"), ISSUE],
+                 checks=[dict(FIX, reason=""), FIX, FIX, None, dict(FIX, id=5, evidence=[])],
+                 summary="完成")
+    issues, checks, _, warnings = reviewer._validate(
+        reply, {"a.py": {8: "risky(x)"}}, {3: {"safe(x)"}, 5: set(), 6: set()})
+    assert issues == [ISSUE]
+    assert [(c["id"], c["verdict"]) for c in checks] == [(3, "fixed"), (5, "unknown"), (6, "unknown")]
+    assert any("2" in w and "snippet" in w for w in warnings)
+    assert any("1" in w and "reason" in w for w in warnings)
+    assert not any("untrusted" in w for w in warnings)
+
+
+@pytest.mark.parametrize("body, reason", [
+    ({"choices":[]}, "choices"),
+    ({"choices":[{"finish_reason":"length"}]}, "截断"),
+    ({"choices":[{"message":{"content":"untrusted"}}]}, "JSON"),
+    ({"choices":[{"message":{"content":None}}]}, "content"),
+])
+def test_reply_errors_preserve_usage_without_leaking_response(monkeypatch, body, reason):
+    monkeypatch.setattr(reviewer, "_completion", lambda *a: dict(body, usage={"total_tokens": 17}))
+    counts = []
+    with pytest.raises(reviewer.ReplyError, match=reason) as error:
+        reviewer._ask("[]", [], usage=counts.append)
+    assert counts == [17] and "untrusted" not in str(error.value)
+
+
+def test_invalid_storage_text_is_not_checkpointed():
+    # JSON 能表示 NUL 和孤立代理码，PostgreSQL 文本字段不能保存它们。
+    reply = dict(issues=[dict(ISSUE, title="x\0"), ISSUE], checks=[dict(FIX, reason="\ud800")], summary="ok")
+    issues, checks, _, warnings = reviewer._validate(reply, {"a.py": {8: "risky(x)"}}, {3: {"safe(x)"}})
+    assert issues == [ISSUE] and checks[0]["verdict"] == "unknown" and len(warnings) == 2
+    with pytest.raises(reviewer.ReplyError, match="summary"):
+        reviewer._validate(dict(reply, summary="x\0"), {}, {})

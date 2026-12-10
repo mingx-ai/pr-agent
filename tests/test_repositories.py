@@ -157,13 +157,13 @@ def test_failed_batch_and_retry(api, monkeypatch):
     def reply(*args):
         calls.append(1)
         content = json.dumps(dict(issues=[], checks=[], summary="done"))
-        # 第二批模型已计费但结果截断，重试后应保留前两批的用量。
+        # 第二批连续两次被截断。手动续审时仅需再请求第二批，四次计费都应保留。
         return dict(usage={"total_tokens":15}, choices=[dict(message={"content":content},
-                    finish_reason="length" if len(calls)==2 else "stop")])
+                    finish_reason="length" if len(calls) in (2, 3) else "stop")])
     monkeypatch.setattr(pipeline.reviewer, "_completion", reply)
     pipeline.process(api.db, 1, git=Git())
     item = api.get(URL).json()["items"][0]
-    assert item["failed"] == 1 and item["tokens"] == 30
+    assert item["failed"] == 1 and item["tokens"] == 45
     assert api.post("/api/runs/1/retry").is_success
     pipeline.process(api.db, 1, git=Git())
     item = api.get(URL).json()["items"][0]

@@ -2,12 +2,12 @@
 import os
 from datetime import datetime
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 from . import reviewer
 from .activity import Activity, report
 from .rules import active_rules
-from .db import Comment, Issue, Pull, Run, change, fields, now
+from .db import Comment, Issue, Pull, ReviewBatch, Run, change, fields, now
 from .github import GitHub
 from .settings import allowed, stored
 from .repositories import lookup, permits
@@ -19,7 +19,10 @@ def current(git, head):
     return pr["state"] == "open" and not pr.get("draft") and pr["head"]["sha"] == head
 
 
-def finish(run, status, error=""):
+def finish(s, run, status, error=""):
+    # 过期轮次不能再重试，不保留含代码证据的临时批次。
+    if status == "stale":
+        s.execute(delete(ReviewBatch).filter_by(run_id=run.id))
     run.status, run.error, run.finished_at = status, error, now()
     # 从 Worker 成功领取任务开始计时，排队等待不计入执行耗时。
     run.duration = round((datetime.fromisoformat(run.finished_at) -
@@ -101,9 +104,18 @@ def analyze(db, run, git, model, config=None):
         with db.begin() as s:
             s.execute(update(Run).filter_by(id=run.id).values(tokens=Run.tokens + tokens))
 
+    def checkpoint(position, fingerprint, result=None):
+        # 同一提交的基线、待复核问题和模型也可能变化，不能仅按批号复用。
+        with db.begin() as s:
+            if result is None:
+                row = s.get(ReviewBatch, (run.id, position))
+                return row.result if row and row.fingerprint == fingerprint else None
+            s.merge(ReviewBatch(run_id=run.id, position=position, fingerprint=fingerprint, result=result))
+
     # 正式审查器在发起每批请求前报告当前文件；测试替身只需提供审查结果。
     if model is None:
-        result = reviewer.review(files, pending, delta, rules=rules, progress=batch, config=config, usage=usage)
+        result = reviewer.review(files, pending, delta, rules=rules, progress=batch, config=config,
+                                 usage=usage, checkpoint=checkpoint)
     else:
         result = model(files, pending, delta)
     report(db, run.id, "validating")
@@ -121,6 +133,8 @@ def analyze(db, run, git, model, config=None):
         # 领取时的历史消耗加本次总量。覆盖批次累加值，避免成功路径重复计数。
         row.tokens = run.tokens + result["tokens"]
         reconcile(s, row, result, delta)
+        # 完整结果与断点清理同事务提交，发布失败时沿用原有发布重试逻辑。
+        s.execute(delete(ReviewBatch).filter_by(run_id=run.id))
     return True
 
 
@@ -174,7 +188,7 @@ def process(db, run_id, git=None, model=None):
         policy = lookup(s, pr.repo)
         # 在 Webhook 与领取之间可能已经撤权或关闭。此时禁止调用任何外部服务。
         if pr.state != "open" or (policy and not permits(policy, pr.installation)):
-            finish(run, "stale")
+            finish(s, run, "stale")
             return
         # 领取任务和冻结规范同一事务完成。失败重试复用快照，避免发布时版本变化。
         activity = s.get(Activity, run_id)
@@ -195,7 +209,7 @@ def process(db, run_id, git=None, model=None):
         config = stored(db)
         if not allowed(config, pr.repo):
             with db.begin() as s:
-                finish(s.get(Run, run_id), "stale")
+                finish(s, s.get(Run, run_id), "stale")
             return
         git = git or GitHub(pr.installation, pr.repo, pr.number, config=config)
         # 仅当提交仍然有效且成功发布后，才能给出完成或部分完成状态。
@@ -213,9 +227,12 @@ def process(db, run_id, git=None, model=None):
                 stage = "发布 GitHub 评论"
                 report(db, run_id, "publishing")
                 status = publish(db, run_id, git)
+    except reviewer.BatchError as exc:
+        # 仅展示由审查器从固定原因构造的提示，不透传第三方异常正文。
+        status, error = "failed", str(exc)
     except Exception as exc:
         # 第三方异常可能含凭据和源码，只对外公开步骤和异常类型。
         status, error = "failed", f"{stage}失败（{type(exc).__name__}）"
     # 无论何种失败，都让后台能查到这一轮的终态与耗时。
     with db.begin() as s:
-        finish(s.get(Run, run_id), status, error)
+        finish(s, s.get(Run, run_id), status, error)
