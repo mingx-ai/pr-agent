@@ -10,7 +10,7 @@ import socket
 import httpx
 
 # 单批按序列化后的字符数分组，令牌消耗以服务端 usage 为准。
-# 文件保持完整，避免将截断的上下文当成修复。
+# 优先保留完整文件；超限时保留连续替换的上下文，纯新增可以按整行拆分。
 MAX_CHARS = 24000
 # 同一轮共享请求上限，限制超大 PR 的请求次数。
 MAX_BATCHES = 12
@@ -39,9 +39,11 @@ P3 低危（low）：有具体维护成本的代码质量、文档和规范问�
 "title":"标题","description":"触发条件和影响","suggestion":"修复建议","rule":"稳定的规则名",
 "severity":"critical|high|medium|low","type":"security|bug|performance|quality"}],
 "checks":[{"id":整数,"verdict":"fixed|open|unknown","reason":"依据","evidence":"改动原文单行"}]}
-只报告 reportable 中的新侧行号，snippet 必须抄录对应代码，去掉 diff 前缀。
-逐个复核 previous，勿重复报告。仅当修改直接解决原问题时判 fixed，evidence 必须逐字引用
-同一变更块新增的修复行，纯删除时引用被删除的问题行。证据不足判 unknown，不得因缺席判 fixed。
+patch 中 +[42] code 表示新侧第 42 行，line 填 42，snippet 逐字复制 code 整行，不带 +[42] 前缀。
+只报告同一文件 reportable 中有编号的新增行；未编号的 + 行不可评论。不得按补丁行数推算行号。
+逐个复核 previous 中按旧版本坐标记录的问题，勿重复报告。仅当修改直接解决原问题时判 fixed，evidence 必须去掉编号与 diff 前缀，逐字引用
+与原问题紧邻的修复行，纯删除时引用被删除的问题行。previous 中的 change 描述从上次审查到现在的局部变化。
+判断修改是否真正消除了触发条件。仅移动、改名或无关修改不是修复，证据不足判 unknown，不得因缺席判 fixed。
 无结果时返回空数组。"""
 
 
@@ -49,7 +51,7 @@ def _parse(file):
     """核实每个变更块的行数，同时保留历史行所在块的修复证据。"""
     # 二进制、超限补丁以及不带标准块头的响应不参与判断。
     patch = file.get("patch") or ""
-    if not patch.startswith("@@ ") or len(patch) > MAX_CHARS:
+    if not patch.startswith("@@ ") or len(patch) > MAX_CHARS * MAX_BATCHES:
         raise ValueError
     added, anchors = {}, {}
     deleted = 0
@@ -63,7 +65,7 @@ def _parse(file):
         # 分隔符换行不属于源代码。空白上下文仍有一个空格前缀。
         end = headers[i + 1].start() if i + 1 < len(headers) else len(patch)
         edits = set()
-        # 所有锚点共享本块的新增行集合，禁止用另一块的改动作为依据。
+        # 连续的删除、插入属于同一处编辑。上下文行隔开的另一处修改不能作为替换证据。
         for row in patch[header.end() + 1:end].splitlines():
             # 文件末尾的换行标志不占用任意一侧的代码行。
             if row == r"\ No newline at end of file":
@@ -77,6 +79,8 @@ def _parse(file):
                 edits.add(text)
             else:
                 anchors[old] = (text, edits, row[0] == "-")
+                if row[0] == " ":
+                    edits = set()
                 old += 1
             # 删除只消耗旧侧行号，上下文则让两侧都前进一行。
             if row[0] == "-":
@@ -104,9 +108,13 @@ def relocate(delta: list[dict], issue: dict) -> tuple[str, int]:
         except ValueError:
             # 纯改名和不完整 patch 都只能可靠地映射路径。
             return target, line
-        # 旧侧若已删除原行，保留原坐标供人工确认。
-        # 即使新片段包含相同的字符串，也无法证明它是同一个问题。
+        # 只迁移唯一的原文移动；重复语句或改写后的代码不猜测目标。
         if line in anchors and anchors[line][2]:
+            text = issue["snippet"].strip()
+            moved = [n for n, code in added.items() if code == text]
+            if anchors[line][0] == text and len(moved) == 1 and sum(
+                    removed and code == text for code, _, removed in anchors.values()) == 1:
+                return target, moved[0]
             return target, line
         # 先扣掉目标之前的删除行，得到去掉所有新增行后的中间位置。
         # 再按新侧行号依次插回新增行，连续插入时比较的是更新后的位置。
@@ -268,6 +276,26 @@ def _storable(text):
     return isinstance(text, str) and not re.search(r"[\x00\ud800-\udfff]", text)
 
 
+def _anchor(added, line, snippet):
+    # 先按字面匹配，避免把源代码本身的一元加号剥掉。只处理明确的补丁前缀。
+    text = snippet.strip()
+    if added.get(line) == text:
+        return line
+    if text not in added.values():
+        prefix = re.match(r"^\+(?:\[([0-9]+)\])?[ \t]+", text)
+        if not prefix:
+            return None
+        text = text[prefix.end():]
+        if prefix[1]:
+            return line if prefix[1] == str(line) and added.get(line) == text else None
+        if added.get(line) == text:
+            return line
+    # 模型数错行时只接受同文件唯一的整行原文，重复语句不能靠距离猜测。
+    matches = [n for n, code in added.items() if code == text]
+    if len(matches) == 1:
+        return matches[0]
+
+
 def _issue_error(issue, lines):
     # 原因只引用协议定义的字段，避免将模型提供的路径或源码带入日志。
     if not isinstance(issue, dict):
@@ -280,10 +308,8 @@ def _issue_error(issue, lines):
         return "path 不属于本批"
     # Python 的 bool 也是 int 的子类，不能让 true 命中第一行。
     line = issue.get("line")
-    if type(line) is not int or line < 1 or line not in lines[issue["path"]]:
-        return "line 不是可评论的新增行"
-    if lines[issue["path"]][line] != issue["snippet"].strip():
-        return "snippet 与指定行原文不符"
+    if type(line) is not int or line < 1:
+        return "line 必须为正整数"
     if issue.get("severity") not in ("critical", "high", "medium", "low"):
         return "severity 无效"
     if issue.get("type") not in ("security", "bug", "performance", "quality"):
@@ -293,7 +319,7 @@ def _issue_error(issue, lines):
         return "包含未允许的字段"
 
 
-def _validate(reply, lines, proofs):
+def _validate(reply, lines, proofs, scope=None):
     """整批结构错误需重新请求，单项错误只过滤该项并标记覆盖不完整。"""
     if not isinstance(reply, dict):
         raise ReplyError("审查结果不是 JSON 对象")
@@ -303,12 +329,20 @@ def _validate(reply, lines, proofs):
     if not _storable(reply["summary"]):
         raise ReplyError("summary 包含无效字符")
     issues, verified, warnings = [], [], []
+    corrected = 0
     for pos, issue in enumerate(reply["issues"], 1):
         error = _issue_error(issue, lines)
         if error:
             warnings.append(f"问题 #{pos}：{error}")
-        else:
-            issues.append(issue)
+            continue
+        added = lines[issue["path"]]
+        # 唯一性按同文件所有可评论行判定，最终坐标仍须属于模型看到的批次。
+        line = _anchor((scope or lines)[issue["path"]], issue["line"], issue["snippet"])
+        if line not in added:
+            warnings.append(f"问题 #{pos}：snippet 无法唯一对应本文件的可评论新增行")
+            continue
+        corrected += line != issue["line"]
+        issues.append(dict(issue, line=line, snippet=added[line]))
 
     # 只有有效复核才占用 ID，防止前一条格式错误阻断后续合法结论。
     pending = proofs.copy()
@@ -336,20 +370,23 @@ def _validate(reply, lines, proofs):
         verified.append(dict(id=ident, verdict=verdict, reason=reason))
     # 遗漏复核不能静默记为已修复。
     verified.extend(dict(id=i, verdict="unknown", reason="模型未返回复核结论") for i in pending)
-    return issues, verified, reply["summary"], warnings
+    summary = reply["summary"]
+    if corrected:
+        summary = f"按唯一原文纠正 {corrected} 条行号。\n" + summary
+    return issues, verified, summary, warnings
 
 
 class BatchError(RuntimeError):
     """可安全显示在管理员审查记录中的批次错误。"""
 
 
-def _review_batch(content, rules, config, usage, lines, evidence, label):
+def _review_batch(content, rules, config, usage, lines, evidence, label, scope):
     # 只有输出不合规时多请求一次。鉴权、网络和配置问题直接报告，避免重复计费。
     reason = ""
     for attempt in range(2):
         try:
             reply, _ = _ask(content, rules, config=config, usage=usage, retry_reason=reason)
-            found, checks, summary, warnings = _validate(reply, lines, evidence)
+            found, checks, summary, warnings = _validate(reply, lines, evidence, scope)
             if attempt:
                 summary = f"{label}重试成功（{reason}）\n" + summary
             if warnings:
@@ -368,81 +405,146 @@ def _review_batch(content, rules, config, usage, lines, evidence, label):
     raise BatchError(f"{label}重试 1 次后仍失败：{reason}") from None
 
 
+def _numbered_patch(patch, added, reportable):
+    # 行号来自已校验的 GitHub 新侧坐标。增量中恢复到基线的行仅作为上下文。
+    numbers = iter(added)
+    rows = patch.splitlines()
+    for index, row in enumerate(rows):
+        if row.startswith("+"):
+            number = next(numbers)
+            if number in reportable:
+                rows[index] = f"+[{number}] {row[1:]}"
+    return "\n".join(rows)
+
+
+def _history(previous, before, anchors, inserted):
+    old, proofs = [], {}
+    for issue in previous:
+        if issue["path"] != before:
+            continue
+        anchor = anchors.get(issue["line"]) if anchors is not None else None
+        # 比较中没有触及旧位置时沿用原状态，不能因同文件其他修改把它改成待复核。
+        if anchors is not None and not anchor:
+            continue
+        item = {k: issue[k] for k in ("id", "line", "snippet", "title", "description")}
+        proof = set()
+        if anchor and anchor[0] == issue["snippet"].strip():
+            text, edits, removed = anchor
+            if not removed and not edits:
+                continue
+            item["change"] = dict(removed=removed, added=sorted(edits))
+            # 整行移动不能当作删除修复；纯删除要求引用被删原文。
+            if not removed or text not in inserted:
+                proof = edits - {"", text} if edits else {text}
+        old.append(item)
+        proofs[issue["id"]] = proof
+    return old, proofs
+
+
+def _parts(path, patch, reportable, old):
+    def encode(text, lines, prior):
+        return json.dumps(dict(path=path, patch=text, reportable=list(lines), previous=prior),
+                          ensure_ascii=False, separators=(",", ":"))
+
+    item = encode(patch, reportable, old)
+    if len(item) + 2 <= MAX_CHARS:
+        yield item, reportable, old
+        return
+    def split_block(rows, start, header=""):
+        # 仅按已经校验的行类型计数，不从源码中的数字反推行号。
+        stop = start + sum(row.startswith(("+", " ")) for row in rows)
+        lines = {n: reportable[n] for n in range(start, stop) if n in reportable}
+        if not lines:
+            return
+        item = encode(header + "\n".join(rows), lines, [])
+        if len(item) + 2 > MAX_CHARS and len(rows) > 1:
+            # 替换操作中的删除和新增不能分离。纯新增可按整行拆分，混合块仅在上下文处分段。
+            cuts = [i for i in range(1, len(rows)) if rows[i].startswith(" ") or rows[i-1].startswith(" ")]
+            if all(row.startswith("+") for row in rows):
+                cuts = [len(rows) // 2]
+            if cuts:
+                mid = min(cuts, key=lambda i: abs(i - len(rows) // 2))
+                next_line = start + sum(row.startswith(("+", " ")) for row in rows[:mid])
+                # 子片段继续使用原始编号，不附加已经失效的整块行数。
+                yield from split_block(rows[:mid], start)
+                yield from split_block(rows[mid:], next_line)
+                return
+        yield item, lines, []
+
+    headers = list(HUNK.finditer(patch))
+    for index, header in enumerate(headers):
+        end = headers[index+1].start() if index+1 < len(headers) else len(patch)
+        rows = patch[header.end()+1:end].splitlines()
+        yield from split_block(rows, int(header[3]), header[0] + "\n")
+    # 旧坐标不一定出现在本轮 PR 补丁中，独立使用两次提交之间的局部证据。
+    if old:
+        yield encode("", {}, old), {}, old
+
+
 def review(files: list[dict], previous: list[dict], delta: list[dict] | None, *,
-           rules=(), progress=None, config=None, usage=None, checkpoint=None) -> dict:
+           rules=(), progress=None, config=None, usage=None, checkpoint=None, history_delta=None) -> dict:
     """首次审查使用 PR，增量审查只发送上次审查以来的差异。"""
     # None 表示从基线全量扫描，空数组则表明已比较且无差异。
     current = {f["filename"]: f for f in files}
     partial = False
     batches = []
+    scope = {}
     size = 0
-    for file in files if delta is None else delta:
-        path = file["filename"]
-        before = file.get("previous_filename", path)
-        # 改名可能发生在本次推送之前，还需排除 PR 基线里的敏感旧文件。
+    history = delta if delta is not None else history_delta
+    changes = {f["filename"]: f for f in history or []}
+    # 跨文件移动也不等于删除风险。仅保留已知问题原文的交集，不把其他文件送给模型。
+    snippets = {i["snippet"].strip() for i in previous}
+    moved = {row[1:].strip() for f in changes.values() if snippets
+             for row in (f.get("patch") or "").splitlines() if row.startswith("+") and row[1:].strip() in snippets}
+    # 全量回退也要复核已经从 PR 消失的文件，但这些文件不能再产生新行评。
+    targets = changes if delta is not None else {**changes, **current}
+    for path, file in targets.items():
+        change = changes.get(path)
+        before = (change or file).get("previous_filename", path)
         if any(SKIP.search(p) for p in (path, before, current.get(path, {}).get("previous_filename", path))):
             partial = True
             continue
         try:
             added, anchors = _parse(file)
-            # 必须在取交集之前记录所有新增行，恢复到基线的代码也可能是移位。
-            inserted = set(added.values())
-            if delta is not None:
-                # compare 中恢复到基线的行不允许在 PR 中评论，仍用于复核旧问题。
-                full = _parse(current[path])[0] if path in current else {}
-                added = {n: text for n, text in added.items() if full.get(n) == text}
+            full = added if file is current.get(path) else (_parse(current[path])[0] if path in current else {})
+            reportable = {n: text for n, text in added.items() if full.get(n) == text}
         except ValueError:
-            # 单个文件缺失不影响其他文件的分析，但必须对外标明覆盖不完整。
             partial = True
             continue
 
-        # 历史问题可能包含时间戳和内部字段，只发送复核所需的信息。
-        # 增量里的旧路径属于上次审查，新增文件没有旧侧。
-        # 全量扫描里的旧路径属于基线，此时只按当前路径查找。
-        # 否则同一轮先改名再新建同名文件时，两个文件会共享同一个问题。
-        prior_path = path if delta is None else before
-        if delta is not None and file.get("status") == "added":
-            prior_path = None
-        old = [{k: issue[k] for k in ("id", "line", "snippet", "title", "description")}
-               for issue in previous if issue["path"] == prior_path]
-        # 回退整个文件时没有可评论的新行，仍需验证历史问题。
-        if not added and not old:
-            continue
-        proofs = {}
-        for issue in old:
-            text, edits, removed = anchors.get(issue["line"], ("", set(), False))
-            # 空集合表示本次没有任何可接受的修复证据。
-            proof = set()
-            # 只有 compare 的旧侧才对应上次提交。纯删除必须命中原文，不能只靠行号。
-            if delta is not None and text and text == issue["snippet"].strip():
-                # 删除又在别处加入原文的情况可能只是移动，不能据此关单。
-                # 未删除的上下文也可通过同块新增的保护条件得到修复。
-                if not removed or text not in inserted:
-                    # 有新增行时必须引用修复内容，不能拿被替换的旧行充当修复。
-                    proof = edits - {"", text}
-                    if not edits and removed:
-                        proof = {text}
-            proofs[issue["id"]] = proof
-        # 只暴露必要的可评论行号，核验使用的索引留在本地。
-        item = json.dumps(dict(path=path, patch=file["patch"], reportable=list(added), previous=old),
-                          ensure_ascii=False)
-        # 保留 JSON 数组括号、分隔符的预算。超限时显式报告只审查了部分内容。
-        if len(item) + 2 > MAX_CHARS:
-            partial = True
-            continue
-        # 优先填充现有批次，装不下再创建下一批，不拆分同一文件。
-        if not batches or size + len(item) + 1 > MAX_CHARS:
-            if len(batches) == MAX_BATCHES:
+        old, proofs = [], {}
+        if history is None:
+            # PR 基线不是旧提交。即使回复声称已修复也不能据此自动关单。
+            old, proofs = _history(previous, path, None, set())
+        elif change and change.get("status") != "added" and previous:
+            try:
+                prior = anchors if change is file else _parse(change)[1]
+                old, proofs = _history(previous, before, prior, moved)
+            except ValueError:
+                # 历史补丁不完整时仍审查当前 PR 可定位的新增行。
                 partial = True
-                break
-            # 三份数据按批次绑定，防止模型引用其他批次里的代码和历史记录。
-            batches.append(([], {}, {}))
-            size = 1
-        items, lines, evidence = batches[-1]
-        items.append(item)
-        size += len(item) + 1
-        lines[path] = added
-        evidence.update(proofs)
+        if not reportable and not old:
+            continue
+        scope[path] = reportable
+        patch = _numbered_patch(file["patch"], added, reportable)
+        for item, allowed, prior_items in _parts(path, patch, reportable, old):
+            if len(item) + 2 > MAX_CHARS:
+                partial = True
+                continue
+            if not batches or size + len(item) + 1 > MAX_CHARS:
+                if len(batches) == MAX_BATCHES:
+                    partial = True
+                    break
+                batches.append(([], {}, {}))
+                size = 1
+            items, lines, evidence = batches[-1]
+            items.append(item)
+            size += len(item) + 1
+            lines.setdefault(path, {}).update(allowed)
+            evidence.update({i["id"]: proofs[i["id"]] for i in prior_items})
+        else:
+            continue
+        break
 
     issues, checks, summaries = [], [], []
     tokens = 0
@@ -462,18 +564,23 @@ def review(files: list[dict], previous: list[dict], delta: list[dict] | None, *,
         if checkpoint:
             # 只对输入和模型身份取摘要，凭据不参与持久化。增量与全量的修复证据不同。
             identity = [(config or {}).get(k, os.getenv("AI_" + k.upper())) for k in ("base_url", "model")]
-            inputs = [PROMPT, rules, identity, delta is None, content]
+            # 其他批次也可能引入重复原文或移动旧代码，使原本可用的证据失效。
+            inputs = [PROMPT, rules, identity, delta is None, content,
+                      {p: scope[p] for p in lines}, {k: sorted(v) for k, v in evidence.items()}]
             fingerprint = sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
             result = checkpoint(completed, fingerprint)
         if result is None:
             label = f"第 {completed + 1}/{len(batches)} 批"
-            result = _review_batch(content, rules, config, account, lines, evidence, label)
+            result = _review_batch(content, rules, config, account, lines, evidence, label, scope)
             if checkpoint:
                 checkpoint(completed, fingerprint, result)
         issues.extend(result["issues"])
         checks.extend(result["checks"])
         summaries.append(result["summary"])
         partial |= result["partial"]
+    if checks:
+        counts = [sum(c["verdict"] == value for c in checks) for value in ("fixed", "open", "unknown")]
+        summaries.insert(0, "历史复核 · 已修复 {} · 仍存在 {} · 待核实 {}".format(*counts))
     # 未调用模型的空变更不消耗令牌，覆盖情况由 partial 单独表示。
     return dict(issues=issues, checks=checks, summary="\n".join(summaries) or "无可审查的新增行",
                 partial=partial, tokens=tokens)

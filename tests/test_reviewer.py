@@ -95,8 +95,7 @@ def test_reverted_pr_still_has_fix_evidence(model):
 
 
 @pytest.mark.parametrize("patch", [
-    # 无关修改、跨块拼凑证据、模型编造替换内容均不能关闭问题。
-    "@@ -2 +2 @@\n-a\n+safe(x)",
+    # 跨块拼凑证据、模型编造替换内容均不能关闭问题；无关改动单独验证不复核。
     "@@ -2 +2 @@\n-a\n+safe(x)\n@@ -8 +8 @@\n-risky(x)\n+bad(x)",
     "@@ -8 +8 @@\n-risky(x)\n+bad(x)",
 ])

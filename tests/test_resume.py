@@ -34,7 +34,7 @@ def test_resume_after_invalid_batch(tmp_path, monkeypatch, changed):
         calls.append(path)
         result = dict(summary=path, issues=[], checks=[])
         if path == "a.py":
-            result["issues"].append(dict(path=path, line=1, snippet=item["patch"].split("\n+")[1],
+            result["issues"].append(dict(path=path, line=1, snippet=item["patch"].split("\n+[1] ")[1],
                 title="除零", description="分母可能为零", suggestion="检查分母",
                 type="bug", severity="high", rule="division"))
         elif calls.count(path) <= 2:

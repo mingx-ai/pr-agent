@@ -220,6 +220,11 @@ def test_partial_then_full(client):
     assert data(client)["issues"][0]["line"] == 9
     git.head = "c"
     post(client, "3", "synchronize", "c")
+    # B 到 C 并未再次插行；复核比较必须从已迁移的 B 开始。
+    def compare(old, head):
+        assert (old, head) == ("b"*40, "c"*40)
+        return []
+    git.compare = compare
     pipeline.process(client.db, 3, git, lambda *args: dict(model(*args), issues=[]))
     view = data(client)
     # 全量回退既要覆盖上轮遗漏，也要避免重复套用同一段行号偏移。

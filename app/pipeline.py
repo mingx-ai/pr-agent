@@ -13,6 +13,10 @@ from .settings import allowed, stored
 from .repositories import lookup, permits
 
 
+class Superseded(Exception):
+    """新推送已取代本轮，退出后仍按过期任务清理断点。"""
+
+
 def current(git, head):
     # 拉取变更与请求模型期间可能有人又推送了一次，写入前必须重新核对。
     pr = git.pr()
@@ -79,10 +83,16 @@ def analyze(db, run, git, model, config=None):
     report(db, run.id, "fetching")
     with db() as s:
         rules = s.get(Activity, run.id).rules
-        # 仅完整成功的轮次可以作为基线，避免把上轮未覆盖的代码永久跳过。
-        # 取相邻的上一轮。部分完成的任务也会迁移坐标，不可叠加更早的偏移。
-        previous = s.scalar(select(Run).filter_by(pr_id=run.pr_id)
-                            .where(Run.id < run.id).order_by(Run.id.desc()))
+        # 空列表也代表分析已落库。跳过中途过期或失败的任务，保留期间的改目标事件。
+        previous = None
+        force_full = run.force_full
+        prior_runs = select(Run.id, Run.head, Run.status, Run.force_full, Run.publish_ids).where(
+            Run.pr_id == run.pr_id, Run.id < run.id).order_by(Run.id.desc())
+        for candidate in s.execute(prior_runs.execution_options(yield_per=8)):
+            if candidate.publish_ids is not None:
+                previous = candidate
+                break
+            force_full |= candidate.force_full
         # 规则变化时重新覆盖整个 PR。旧版任务没有快照，按仅使用内置规范处理。
         prior = s.get(Activity, previous.id) if previous else None
         changed = rules != (prior.rules if prior else [])
@@ -92,11 +102,18 @@ def analyze(db, run, git, model, config=None):
     # 完整 PR 用来校验行评坐标，即使增量审查也需要读取。
     # 增量差异中撤销的改动不一定还能在 PR 页面定位。
     files = git.files()
-    # 改目标分支、强推分叉、上轮失败或截断，均退回完整 PR 差异。
-    delta = None
-    if previous and previous.status == "completed" and not (run.force_full or changed) and previous.head != run.head:
-        delta = git.compare(previous.head, run.head)
+    # 上轮只覆盖部分文件时仍需全量，但历史坐标已经迁移，复核应使用两次提交间的真实差异。
+    history_delta = None
+    if previous and previous.head != run.head:
+        history_delta = git.compare(previous.head, run.head)
+    delta = history_delta if previous and previous.status == "completed" and not (force_full or changed) else None
+
     def batch(completed, total, paths):
+        # Webhook 可在上一批等待模型时到达，不再为过期提交发起下一次请求。
+        with db() as s:
+            pr = s.get(Pull, run.pr_id)
+            if pr.head != run.head or pr.state != "open":
+                raise Superseded
         report(db, run.id, "analyzing", completed, total, paths)
 
     def usage(tokens):
@@ -115,7 +132,7 @@ def analyze(db, run, git, model, config=None):
     # 正式审查器在发起每批请求前报告当前文件；测试替身只需提供审查结果。
     if model is None:
         result = reviewer.review(files, pending, delta, rules=rules, progress=batch, config=config,
-                                 usage=usage, checkpoint=checkpoint)
+                                 usage=usage, checkpoint=checkpoint, history_delta=history_delta)
     else:
         result = model(files, pending, delta)
     report(db, run.id, "validating")
@@ -132,7 +149,7 @@ def analyze(db, run, git, model, config=None):
         row.files = [f["filename"] for f in (files if delta is None else delta)]
         # 领取时的历史消耗加本次总量。覆盖批次累加值，避免成功路径重复计数。
         row.tokens = run.tokens + result["tokens"]
-        reconcile(s, row, result, delta)
+        reconcile(s, row, result, history_delta)
         # 完整结果与断点清理同事务提交，发布失败时沿用原有发布重试逻辑。
         s.execute(delete(ReviewBatch).filter_by(run_id=run.id))
     return True
@@ -169,7 +186,8 @@ def publish(db, run_id, git):
     coverage = "部分完成，存在未覆盖的变更" if run.partial else "已完成"
     counts = " · ".join(f"{label} {sum(i.severity == key for i in active)}"
                         for key, label in zip(("critical", "high", "medium", "low"), ("严重", "高", "中", "低")))
-    git.summary(f"### PR Agent · {coverage}\n\n提交 `{run.head[:8]}` · 本轮行评 {len(planned)} 条"
+    scope = "增量审查" if run.mode == "incremental" else "全量审查"
+    git.summary(f"### PR Agent · {scope} · {coverage}\n\n提交 `{run.head[:8]}` · 本轮行评 {len(planned)} 条"
                 f"\n\n待处理 **{len(active)}**（含疑似安全风险 {risks}） · 已修复 {fixed}\n\n{counts}",
                 head=run.head)
     return "partial" if run.partial else "completed"
@@ -219,14 +237,18 @@ def process(db, run_id, git=None, model=None):
         if current(git, run.head):
             if pr.head != run.head:
                 with db.begin() as s:
-                    s.execute(update(Pull).filter_by(id=pr.id, head=pr.head, updated_at=pr.updated_at)
-                              .values(head=run.head))
+                    corrected = s.execute(update(Pull).filter_by(id=pr.id, head=pr.head, updated_at=pr.updated_at,
+                                                                  state="open").values(head=run.head))
+                    if not corrected.rowcount:
+                        raise Superseded
             stage = "获取变更或模型审查"
             # 上次已保存模型响应时从发布步骤继续，不重复消耗 Token。
             if run.publish_ids is not None or analyze(db, run, git, model, config):
                 stage = "发布 GitHub 评论"
                 report(db, run_id, "publishing")
                 status = publish(db, run_id, git)
+    except Superseded:
+        status = "stale"
     except reviewer.BatchError as exc:
         # 仅展示由审查器从固定原因构造的提示，不透传第三方异常正文。
         status, error = "failed", str(exc)
