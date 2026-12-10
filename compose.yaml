@@ -1,0 +1,63 @@
+name: mr-agent
+services:
+  db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: mr
+      POSTGRES_USER: mr
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请先设置数据库密码}
+    volumes:
+      - data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "mr"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+  redis:
+    image: redis:6-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+  api:
+    image: mr-agent:local
+    build: .
+    environment:
+      DATABASE_URL: &database postgresql+psycopg://mr:${POSTGRES_PASSWORD}@db/mr
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?请设置管理密码}
+      <<: &settings
+        # 首次保存前可从旧部署导入配置。API 与 Worker 必须共用加密密钥。
+        SETTINGS_ENCRYPTION_KEY: ${SETTINGS_ENCRYPTION_KEY:-}
+        GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+        GITHUB_BOT_LOGIN: ${GITHUB_BOT_LOGIN:-}
+        GITHUB_PRIVATE_KEY_PATH: /run/secrets/github_key
+        AI_BASE_URL: ${AI_BASE_URL:-}
+        AI_API_KEY: ${AI_API_KEY:-}
+        AI_MODEL: ${AI_MODEL:-}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+    secrets: [github_key]
+    ports: ["127.0.0.1:${PORT:-8000}:8000"]
+    depends_on:
+      db: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  worker:
+    image: mr-agent:local
+    command: celery -A app.worker:celery worker -B -s /tmp/mr-beat --concurrency=2 -l INFO
+    environment:
+      DATABASE_URL: *database
+      REDIS_URL: redis://redis:6379/0
+      <<: *settings
+    secrets: [github_key]
+    depends_on:
+      api: {condition: service_healthy}
+      redis: {condition: service_healthy}
+volumes:
+  data:
+secrets:
+  github_key:
+    file: ${APP_KEY_FILE:-./.empty-key}

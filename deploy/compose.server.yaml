@@ -1,0 +1,15 @@
+# 与同机其他 Compose 项目隔离；只通过基础配置发布回环端口。
+services:
+  db:
+    restart: unless-stopped
+  redis:
+    restart: unless-stopped
+  api:
+    # 仅此站点允许匿名查看脱敏的审查数据。
+    environment:
+      PUBLIC_DASHBOARD: "true"
+    image: pr-agent:local
+    restart: unless-stopped
+  worker:
+    image: pr-agent:local
+    restart: unless-stopped

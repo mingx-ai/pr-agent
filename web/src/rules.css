@@ -1,0 +1,24 @@
+/* 沿用控制台的面板、状态标签和留白，工具栏整组换行。 */
+.rules {padding:20px 22px}
+.rules .heading {flex-wrap:wrap}
+.rules>p {margin:7px 0 19px}
+.rules .ant-alert {margin-bottom:16px}
+/* 长路径和连续代码只能在正文列内换行，操作区保持固定宽度。 */
+.rule-item {display:flex;align-items:flex-start;gap:24px;padding:20px 0;border-top:1px solid var(--line);border-bottom:0}
+.rule-item:last-of-type {padding-bottom:0}
+.rule-copy {flex:1;min-width:0;overflow-wrap:anywhere}
+.rule-copy h3 {margin:0}
+/* 中文与代码共享行距，保留规则中的分段及缩进。 */
+.rule-copy .ant-typography {white-space:pre-wrap;color:#43536c;line-height:1.75;margin:8px 0}
+.rule-actions {flex:none}
+.rule-actions .ant-switch {margin-right:6px}
+/* 确认气泡通过 Portal 挂到 body，独立限制超长名称。 */
+.rule-delete {display:block;max-width:min(280px,65vw);overflow-wrap:anywhere}
+@media(max-width:660px){
+  .rules {padding:16px}
+  /* 在窄屏把按钮移到正文下方，避免正文只剩几个汉字宽。 */
+  .rule-item {flex-direction:column;gap:12px}
+  .rule-copy {width:100%}
+  .rule-actions {width:100%;justify-content:flex-end}
+  .rule-actions .ant-switch {margin-right:auto}
+}

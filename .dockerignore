@@ -1,0 +1,16 @@
+**
+!app/
+!app/*.py
+!requirements.txt
+!web/
+!web/package*.json
+!web/tsconfig.json
+!web/index.html
+!web/src/
+!web/src/**
+!web/public/
+!web/public/**
+web/node_modules
+web/dist
+web/tests
+app/__pycache__

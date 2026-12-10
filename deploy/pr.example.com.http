@@ -1,0 +1,12 @@
+# 仅此域名使用独立验证目录，证书续期不需停止现有 Nginx。
+server {
+    listen 80;
+    server_name pr.example.com;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/pr-agent-acme;
+        try_files $uri =404;
+    }
+    # 拒绝明文回调，避免将带签名的请求重定向。
+    location / { return 404; }
+}

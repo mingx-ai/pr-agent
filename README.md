@@ -1,0 +1,131 @@
+# PR Agent
+
+面向 GitHub.com 的 PR 自动审查和中文管理后台。所有代码都在此目录内，可单独复制。不会执行 PR 中的程序，也不会自动批准、拒绝或合并 PR。
+
+## 公网部署示例
+
+参见[服务器部署与 GitHub 接入](deploy/README.md)。请将示例域名和路径替换为实际值。开启访客模式前，请确认允许公开仓库和 PR 元数据。
+
+## 先在本机看效果
+
+在本目录执行以下命令。需要 Python 3.12、Node.js 22 和 npm。如果已经有 .venv 和 web/dist，可直接执行最后一行。
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+(cd web && npm ci && npm run build)
+.venv/bin/python -m app.demo
+```
+
+打开 [演示后台](http://127.0.0.1:18471)。点击「最近更新的 PR」里的标题，切换「问题与评论」与「审查记录」。点击「处理详情」，选择新状态、填写理由并保存。返回概览可查看计数变化。演示只绑定本机，看板免登录。「系统配置」使用演示账号 `admin` 和密码 `demo-only`，仅模拟连接与同步，请勿输入真实密钥。演示禁用了 Webhook，使用临时 SQLite 和虚构数据，重启后重置。请勿将演示端口发布到公网。
+
+## 首页状态与审查规范
+
+首页每 3 秒读取一次所有仓库的 Agent 状态。心跳灯代表 Celery Worker 最近是否上报，超过 30 秒未收到心跳会显示中断；接口请求失败则显示连接异常。在线待命表示当前没有活动任务，不能据此判断 GitHub 凭据或模型是否有效。点击任务中的 PR 可查看详情。进度条只表示模型已完成的批次，校验及发布另有步骤。
+
+演示环境每 48 秒回放一次准备、获取变更、代码分析、校验结果、发布反馈和空闲状态。演示中的规则可修改，重启后重置。回放使用样例记录的历史规则，不发起模型请求。
+
+在「审查规范」点击「新增规则」，输入名称和具体要求，打开启用开关后保存。例如「日志脱敏」可以要求检查新增日志是否直接输出授权令牌，命中时指出位置和脱敏方式。正式环境初始没有自定义规则。默认跟随全部已启用规则，可在「代码仓库」为各仓库单独选择。标题最长 80 字符，正文最长 2,000 字符，启用项标题与正文合计最多 12,000 字符。不要填写密钥，启用内容会传给模型。
+
+- Worker 领取任务时固定当时启用的版本。修改不会打断正在执行的任务，也不会自动触发历史 PR。规范变化后，该 PR 下一轮会重新检查整个 PR 差异，仍受可审查文件、行号和模型输入上限约束。
+- 同一轮的所有批次和失败重试复用快照。进入「拉取请求 → PR 标题 → 审查记录 → 本轮审查规范」查看当时的版本和全文。停用或删除规则不会改写旧记录。
+- 升级沿用旧目录、数据库、Compose 项目名称与评论去重标记。用 `docker compose up --build -d --wait` 同时更新 API 和 Worker，首次启动自动创建所需新表，无需清空数据。
+
+## 使用 GitHub.com
+
+1. 准备可接收 HTTPS 请求的地址。将公网的 `POST /webhook` 反向代理到这台机器的 `http://127.0.0.1:8000/webhook`，保留原始请求体和签名头。后台保留在内网或受控的 HTTPS 域名下。GitHub 无法直接访问你的 localhost。
+2. 在 [GitHub Apps](https://github.com/settings/apps/new) 创建应用。填应用名、主页及上述 Webhook URL，勾选 Active 和 SSL 校验。用 `openssl rand -hex 32` 生成独立的 Webhook secret，稍后在系统配置中输入相同的值。
+3. Repository permissions 开启 **Pull requests · Read and write** 及 **Contents · Read-only**，保留默认的 Metadata 读取权限。订阅 **Pull request**、**Pull request review comment**、**Pull request review thread**。无需额外配置仓库级 Webhook，也无需个人访问令牌。参考 [注册 GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)、[事件说明](https://docs.github.com/en/webhooks/webhook-events-and-payloads)、[PR Review API](https://docs.github.com/en/rest/pulls/reviews)。
+4. 记录 **App ID**，生成并下载 PEM 私钥。妥善保管私钥，稍后在系统配置中粘贴完整 PEM。在 Install App 中只选择准备用于联调的仓库。组织仓库可能需要管理员批准。
+5. 复制配置模板，新部署只需填写下面三项。不要把密钥贴进聊天、提交到 Git 或写入前端文件。
+
+```sh
+cp .env.example .env
+```
+
+| 变量 | 填写说明 |
+| --- | --- |
+| POSTGRES_PASSWORD | 用 `openssl rand -hex 24` 生成，使用十六进制可避免数据库 URL 转义问题 |
+| ADMIN_PASSWORD | 后台的独立强密码，用户名固定为 admin |
+| SETTINGS_ENCRYPTION_KEY | 独立执行 `openssl rand -hex 32` 生成。API 和 Worker 共用，须与数据库分开安全备份，丢失后无法解密已保存配置 |
+
+6. 在本目录启动 Docker Compose。首次构建会下载依赖。若数据库已存在，修改 .env 中的数据库密码不会重置库内已有账户。
+
+```sh
+docker compose config -q
+docker compose up --build -d --wait
+docker compose ps
+docker compose logs --tail=60 worker
+```
+
+访问 [正式后台](http://127.0.0.1:8000)，用 admin 和 ADMIN_PASSWORD 登录。使用浏览器 Basic 认证，远程访问务必使用 HTTPS。只部署一个带 Beat 的 Worker 服务。停止用 `docker compose down`，数据保留在 PostgreSQL 卷里。
+
+### 系统配置
+
+进入「系统配置」，使用 admin 和 ADMIN_PASSWORD 登录。Portal 使用数据库会话和 HttpOnly Cookie，在同一浏览器下跨标签页、刷新和重启保留登录。连续 7 天无操作后过期，正常访问会续期，后台轮询不续期。退出登录会撤销当前浏览器会话。未启用访客模式的部署仍要求浏览器 Basic 认证。请仅授权可信管理员，能更改模型地址的用户可决定后续 PR 代码发送到哪里。
+
+1. **GitHub 仓库**填写数字 App ID、机器人账号（应用 slug 后跟 `[bot]`）和完整 RSA PEM 私钥。仓库每行一个 `owner/repo`，这里是允许范围，留空表示不额外限制，仍须在「代码仓库」打开自动审查。测试会验证 App 身份、指定仓库的安装和权限。新增仓库需先在 GitHub 为 App 授权。
+2. **Webhook**填写公网 HTTPS 回调地址和签名密钥。保存后本机立即使用新密钥验签。需要修改 GitHub 时，再点「同步到 GitHub」并确认，影响该 App 的全部仓库。切换期间验签失败的事件需手动重投。测试会比对远端地址、JSON 格式、SSL 校验及是否设有密钥。GitHub 隐藏密钥，须用真实投递确认公网可达性和签名一致性。
+3. **大模型**填写获准接收代码的公网 HTTPS 地址（通常以 `/v1` 结束）、API Key 和模型名称。系统追加 `/chat/completions`。测试会发起一次可能计费的 JSON 对话，不传仓库代码。更换地址必须重填 API Key。页面配置不支持内网、代理或重定向。
+4. **保存配置**将整份配置加密写入数据库。测试只使用表单，不会保存。已保存的密钥不会回显，留空沿用旧值。新事件和新领取的任务使用最新配置，已运行的任务沿用原值。正式环境无需重启。
+
+升级已有部署时，保留旧环境变量及 `APP_KEY_FILE` 路径，补充加密密钥后重新部署。首次保存前仍使用原有配置，保存后以数据库为准。API 为执行连接测试也需要访问原有凭据。确认迁移成功后可清空旧 GitHub、Webhook 和模型变量，移除旧密钥挂载并重建服务。未提供私钥文件时 Compose 挂载随项目提供的空文件 `.empty-key`。
+
+### 同步并开启代码仓库
+
+1. 保存系统配置后，管理员在「代码仓库」点击「从 GitHub 刷新」，同步授权清单并更新统计。访客只能刷新已同步的统计。收到 GitHub 的 `installation_repositories` 新增或移除授权事件后，服务会立即在后台重新拉取清单。Webhook 日志中的 `sync_requested` 表示已请求同步，结果以仓库页的上次同步时间和错误提示为准。Worker 每分钟检查一次，首次启动和系统配置变化后会提前同步，平时每 15 分钟同步一次。同步使用 [GitHub App 安装列表](https://docs.github.com/en/rest/apps/apps#list-installations-for-the-authenticated-app) 和 [每个安装的授权仓库](https://docs.github.com/en/rest/apps/installations#list-repositories-accessible-to-the-app-installation)，不需要为每个项目创建应用。
+2. **新发现的仓库默认关闭自动审查**，没有 PR 的仓库也会显示。找到测试仓库，点「配置」选择审查规范，开启自动审查并保存。首次升级时保留有历史 PR 的仓库原有行为。同步失败会保留上次成功清单，取消授权会停用审查并保留历史。重新授权后需手动开启。
+3. 规范可选「跟随全局」「自选规范」「仅内置规范」。自选项只应用仍存在且已启用的规则，停用后不再用于新轮次。所有仓库统一使用「系统配置 → 大模型」中的 API 地址、API Key 和模型名称。升级前保存的仓库模型名称不再生效，无需逐个清除。
+4. 开关控制后续事件和待领取的任务。已执行中的审查继续完成。关闭期间仍会更新已授权范围内的 PR 和讨论状态。再次开启不会补跑旧 PR，可推送新提交触发审查。
+
+仓库页统计全部历史。完整审查率为完整完成轮次除以完整完成、部分完成和失败轮次之和，排队、运行和过期轮次排除在分母外。该比例衡量流程完成情况。结合已修复、误报、未解决问题及其中的安全风险评估发现质量。点击仓库名或问题数可以查看明细。Token 按模型返回的 `usage.total_tokens` 累计，包含已报告用量的失败批次及重试，未返回用量的请求不作估算。升级前缺失的用量无法补回。
+
+### 验收第一条真实 PR
+
+- 在测试仓库创建非草稿 PR。在应用的 Advanced → Recent Deliveries 查找 `pull_request`，应返回 202。后台 Webhook 日志显示接收结果，任务执行结果在 PR 详情里查看。
+- Worker 每 5 秒扫描排队任务。首轮处理完整 PR 差异。有效问题会出现在 Files changed 的新增行，Conversation 中有一条可更新的汇总。没有发现问题时仍有汇总。
+- 回复某条机器人行评，再点 Resolve conversation。后台应显示回复和讨论关闭，问题本身保持原状态。重新打开讨论也会同步。
+- 推送修复提交。基线取最近已保存分析结果的提交，跳过中间未完成分析的轮次。新推送抵达后，旧轮停止发起后续批次。即使退回全量审查，也单独比较两次提交，核对原问题是否修复。未触及的旧问题保留状态，代码移动不算修复。模型需要引用实际修改证据，证据不足标记待复核。人工可标记误报、接受风险、修复或重新打开。不会代替开发者在 GitHub 关闭讨论。
+- 重投同一 delivery 不会新增轮次。模型输出截断、JSON 无效或整批结构错误时，系统仅对该批自动重试一次。单条问题校验失败会保留其他有效结果，标记为部分完成，管理员审查记录的摘要会按批次显示过滤总数和前 3 条原因。
+- 审查失败时从 PR → 审查记录重试当前版本。同一轮复用输入、规则和模型一致的已校验批次。全轮结果保存后清除断点，发布失败可单独续发评论。过期提交不再发布。漏发事件可在 GitHub Recent Deliveries 手动重投。
+
+## 怎么读源码
+
+建议先读 [完整流程测试](tests/test_flow.py)，再按照下面的顺序读。正常路径为 Webhook → 数据库排队 → Worker → GitHub 差异 → 模型 → 校验 → 行评和汇总。
+
+| 文件 | 负责的事情 |
+| --- | --- |
+| [main.py](app/main.py) | HTTP 验签、后台认证、看板、人工处理和失败重试 |
+| [settings.py](app/settings.py) | 管理配置读写、加密、版本冲突、连接测试及同步入口 |
+| [hooks.py](app/hooks.py) | 识别事件、同一版本去重、记录回复及讨论状态 |
+| [db.py](app/db.py) | PR、审查轮次、问题、评论、历史和投递记录 |
+| [activity.py](app/activity.py) | Worker 心跳、审查阶段和各轮规范快照 |
+| [repositories.py](app/repositories.py) | 授权同步、旧仓库迁移与仓库级审查配置 |
+| [repo_metrics.py](app/repo_metrics.py) | 按仓库汇总审查轮次、问题和 Token 用量 |
+| [rules.py](app/rules.py) | 全局规范、启用预算和编辑冲突检测 |
+| [worker.py](app/worker.py) | Celery 调度、Redis 传输和超时回收 |
+| [pipeline.py](app/pipeline.py) | 从 process 开始，串起 analyze、reconcile 和 publish |
+| [github.py](app/github.py) | App 签名、安装令牌、文件分页、比较提交和发布评论 |
+| [reviewer.py](app/reviewer.py) | 模型提示词、分批、行号匹配、历史证据及修复验证 |
+| [web/src](web/src) | main.tsx 负责页面，Overview 是看板，Details 是抽屉，model.ts 统一统计口径 |
+
+## 指标和边界
+
+- 按北京时间和任务创建时间统计。当天同一 PR 产生三轮任务，计 1 个 PR、3 轮。失败重试沿用原任务。新增问题按首次发现日期统计，回复数不增加问题数。
+- 待处理包括待复核。疑似安全风险按未解决的 security 问题计数，属于模型判断，尚未接入独立漏洞扫描器。已修复是当前状态，包含有证据的模型复核和人工决定。
+- 审查范围是 GitHub 返回的 diff。模型看到的可评论行带有新侧行号。行号不符时，仅在同文件的可评论范围内按唯一整行原文纠偏，重复文本或证据不足时不猜测位置。超限文件优先按完整变更块分批，纯新增文件可按整行拆分。每批最多 24,000 字符、最多 12 批。敏感路径、缺失或过大的补丁等会导致部分完成。强推分叉、目标分支更换或上一轮不完整时回退全量。无法确认历史问题已修复时保留问题。
+- 代码变更与相关历史问题会发到所配置的模型服务。路径过滤不能保证删除业务代码中的所有秘密。数据库保存问题片段和评论，需限制访问、定期备份。只对授权仓库和可信模型启用。
+- 当前是单管理员后台，按应用安装范围管理仓库。后台拉取全部审查记录与问题，投递日志展示最近 300 条。适用于先在小团队试用。评论同步依赖收到的 Webhook，不会自动回填接入前的历史 PR。
+- 401 先核对签名密钥、请求体是否被代理重写或后台登录密码。任务长期排队检查 Worker 和 Redis。鉴权失败核对 App ID、安装范围和 PEM 可读性；发布失败核对机器人登录名及 PR 写权限。模型阶段失败核对地址、JSON 输出支持和模型授权。
+
+## 运行测试
+
+```sh
+.venv/bin/pip install pytest
+.venv/bin/python -m pytest -q
+(cd web && npm test && npm run build)
+```
+
+[两轮集成测试](tests/test_integration.py) 使用临时 RSA 密钥、真实签名、SQLite 和模拟 HTTP 传输，覆盖首次审查、行评发布、增量复核和摘要更新，不会调用真实模型或写入仓库。
+
+进度展示参考 [celery-progress](https://github.com/czue/celery-progress)，审查要求的注入方式参考 [PR-Agent 配置](https://github.com/The-PR-Agent/pr-agent/blob/main/pr_agent/settings/configuration.toml)。开发时参考了 [PR-Agent 的 GitHub 事件处理](https://github.com/The-PR-Agent/pr-agent/blob/main/pr_agent/servers/github_app.py)、[reviewdog 的 GitHub 评论适配](https://github.com/reviewdog/reviewdog/blob/master/service/github/github.go) 和 [FastAPI 全栈模板](https://github.com/fastapi/full-stack-fastapi-template)。本项目独立实现，无需安装这些项目。
