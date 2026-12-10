@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {authHeader,requestSettings,writeFields} from '../src/settingsApi.ts'
+import {requestSettings,writeFields} from '../src/settingsApi.ts'
 
 // 表单展示密钥的配置状态，但不能把状态当作密钥提交。
 const values={app_id:'123',bot_login:'review[bot]',repositories:' org/one  \n\norg/two',
@@ -13,46 +13,94 @@ test('保存和测试共用仓库拆分规则，空密钥保留，密钥内容�
   assert.deepEqual(writeFields({...values,repositories:'  '},7).repositories,[])
 })
 
-test('配置请求显式携带管理员凭据，禁用缓存及重定向',async t=>{
-  const auth=authHeader('admin','pass')
+test('登录只向同源会话接口提交密码，配置和其他管理请求使用 Cookie',async t=>{
+  const {login,apiFetch,setAuthenticated}=await import('../src/session.ts')
+  t.after(()=>setAuthenticated(false))
+  const calls:[string,RequestInit][]=[]
   t.mock.method(globalThis,'fetch',async(url:string,init:RequestInit)=>{
-    assert.equal(url,'/api/settings/sync')
-    assert.equal(init.method,'POST')
-    assert.equal(new Headers(init.headers).get('Authorization'),'Basic YWRtaW46cGFzcw==')
-    assert.equal(init.credentials,'omit')
-    assert.equal(init.redirect,'error')
-    assert.equal(init.cache,'no-store')
-    // 同步只接受已保存的版本，不能带入当前输入框里的密钥。
-    assert.deepEqual(JSON.parse(String(init.body)),{version:7})
-    return Response.json({message:'同步成功'})
+    calls.push([url,init])
+    return Response.json({ok:true})
   })
-  assert.deepEqual(await requestSettings(auth,'/sync',{version:7}),{message:'同步成功'})
-})
-
-test('认证失败要求重新登录，代理错误页不进入提示文案',async t=>{
-  const mock=t.mock.method(globalThis,'fetch',async()=>new Response('sensitive',{status:401}))
-  await assert.rejects(requestSettings('wrong'),{name:'Unauthorized'})
-  // 代理在服务不可用时可能直接返回 HTML。
-  mock.mock.mockImplementation(async()=>new Response('sensitive',{status:502}))
-  await assert.rejects(requestSettings('token'),/配置服务/)
-})
-
-test('管理登录只向同源 API 发送内存凭据，退出后不再携带',async t=>{
-  const {setAuthorization,apiFetch}=await import('../src/session.ts')
-  const calls:RequestInit[]=[]
-  t.mock.method(globalThis,'fetch',async(_:string,options:RequestInit)=>{
-    calls.push(options)
-    return Response.json({})
-  })
-  // 访客未登录，应用不能自行构造认证头。
   await apiFetch('/api/dashboard')
-  const auth=authHeader('admin','secret')
-  setAuthorization(auth)
-  await apiFetch('/api/issues/3/status',{method:'POST',headers:{'Content-Type':'application/json'}})
+  await login('admin','测试密码')
+  await requestSettings('/sync',{version:7})
   await assert.rejects(apiFetch('https://other.example/api/dashboard'))
-  setAuthorization()
+  assert.deepEqual(calls.map(([url,c])=>[url,c.method??'GET',c.body&&JSON.parse(String(c.body))]),[
+    ['/api/dashboard','GET',undefined],
+    ['/api/session','POST',{username:'admin',password:'测试密码'}],
+    ['/api/settings/sync','POST',{version:7}]
+  ])
+  for(const [,options] of calls){
+    const headers=new Headers(options.headers)
+    assert.equal(headers.has('Authorization'),false)
+    assert.equal(headers.get('X-Portal-Request'),'1')
+    assert.equal(options.credentials,'same-origin')
+    assert.equal(options.redirect,'error')
+    assert.equal(options.cache,'no-store')
+  }
+  assert.deepEqual(calls.map(([,c])=>new Headers(c.headers).get('X-Portal-Session')),[null,null,'required'])
+})
+
+test('错误密码和代理异常不回显请求内容，也不切换管理员状态',async t=>{
+  const {login,apiFetch}=await import('../src/session.ts')
+  const mock=t.mock.method(globalThis,'fetch',async()=>new Response('sensitive',{status:401}))
+  await assert.rejects(login('admin','wrong'),/密码/)
+  mock.mock.mockImplementation(async()=>new Response('sensitive',{status:502}))
+  await assert.rejects(requestSettings(),/配置服务/)
   await apiFetch('/api/dashboard')
-  assert.deepEqual(calls.map(c=>new Headers(c.headers).get('Authorization')),[null,auth,null])
-  assert.equal(calls[1].redirect,'error')
-  assert.equal(new Headers(calls[1].headers).get('Content-Type'),'application/json')
+  assert.equal(new Headers(mock.mock.calls.at(-1)!.arguments[1]?.headers).has('X-Portal-Session'),false)
+})
+
+test('恢复登录后，退出失败仍保留身份，直到服务端确认注销',async t=>{
+  const {logout,setAuthenticated,apiFetch}=await import('../src/session.ts')
+  const calls:[string,RequestInit][]=[]
+  let reloads=0
+  Object.assign(globalThis,{window:{location:{reload:()=>reloads++}}})
+  t.after(()=>{Reflect.deleteProperty(globalThis,'window');setAuthenticated(false)})
+  t.mock.method(globalThis,'fetch',async(url:string,options:RequestInit)=>{
+    calls.push([url,options])
+    return calls.length===1?new Response('',{status:503}):Response.json({ok:true})
+  })
+  setAuthenticated(true)
+  await assert.rejects(logout())
+  assert.equal(reloads,0)
+  await apiFetch('/api/rules')
+  assert.equal(new Headers(calls[1][1].headers).get('X-Portal-Session'),'required')
+  await logout()
+  assert.equal(calls[2][0],'/api/session')
+  assert.equal(calls[2][1].method,'DELETE')
+  assert.equal(reloads,1)
+})
+
+test('管理员会话失效时清除当前界面，访客收到 401 不反复刷新',async t=>{
+  const {setAuthenticated,apiFetch}=await import('../src/session.ts')
+  let reloads=0
+  Object.assign(globalThis,{window:{location:{reload:()=>reloads++}}})
+  t.after(()=>{Reflect.deleteProperty(globalThis,'window');setAuthenticated(false)})
+  t.mock.method(globalThis,'fetch',async()=>new Response('',{status:401}))
+  setAuthenticated(true)
+  await apiFetch('/api/dashboard')
+  await apiFetch('/api/dashboard')
+  assert.equal(reloads,1)
+})
+
+test('其他标签页只接收登录和退出通知，重新从服务端加载身份',async t=>{
+  const {watchSession,login,logout}=await import('../src/session.ts')
+  let reloads=0
+  Object.assign(globalThis,{window:{location:{reload:()=>reloads++}}})
+  const other=new BroadcastChannel('portal-session')
+  const stop=watchSession()
+  t.after(()=>{stop?.();other.close();Reflect.deleteProperty(globalThis,'window')})
+  t.mock.method(globalThis,'fetch',async()=>Response.json({ok:true}))
+  const event=()=>new Promise(resolve=>{other.onmessage=e=>resolve(e.data)})
+  const signedIn=event()
+  await login('admin','测试口令')
+  assert.equal(await signedIn,'login')
+  const signedOut=event()
+  await logout()
+  assert.equal(await signedOut,'logout')
+  assert.equal(reloads,1)
+  const reloaded=new Promise<void>(resolve=>{window.location.reload=()=>resolve()})
+  other.postMessage('login')
+  await reloaded
 })

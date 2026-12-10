@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
+from . import sessions
 from .db import Comment, Event, History, Issue, Pull, Run, change, connect, fields, now
 from .hooks import receive
 from .repositories import register_repositories, synchronize
@@ -104,6 +105,8 @@ def create_app(db=None, *, demo=False):
             # 仅返回错误类别，避免把含私有仓库内容的原始消息回显给请求方。
             raise HTTPException(400, "事件字段无效") from exc
 
+    sessions.register_sessions(app, db, demo)
+
     def admin(request: Request, response: Response, auth=Depends(HTTPBasic(auto_error=False))):
         # 使用反向代理提供 HTTPS。禁止浏览器跨站携带缓存的 Basic 凭据修改数据。
         # 看板含私有仓库信息，禁止浏览器和中间代理保存响应副本。
@@ -115,12 +118,18 @@ def create_app(db=None, *, demo=False):
         route = request.scope["route"].path
         settings = route.startswith("/api/settings")
         request.state.readonly = False
+        request.state.authenticated = sessions.authenticated(db, request, response, demo)
+        if request.state.authenticated:
+            return
+        # 已登录的标签页不能在会话失效后静默退回访客数据或浏览器缓存的 Basic 身份。
+        if request.headers.get("x-portal-session") == "required":
+            raise HTTPException(401, "登录已失效，请重新登录")
         if public and request.method == "GET" and route in PUBLIC_READS and not auth:
             request.state.readonly = True
             return
         if demo and not settings:
             return
-        password = "demo-only" if demo else os.getenv("ADMIN_PASSWORD")
+        password = sessions.password(demo)
         # 没有配置后台密码时也拒绝登录，不提供可猜测的默认密码。
         if not password or not auth or auth.username != "admin" or not hmac.compare_digest(
                 password.encode(), auth.password.encode()):
@@ -146,7 +155,8 @@ def create_app(db=None, *, demo=False):
                     return [visitor_row(r, i) for i, r in enumerate(s.scalars(q))]
                 return [fields(r, *exclude) for r in s.scalars(q)]
             # 由服务端给出北京时间的日期，避免客户端时区改变今日的统计范围。
-            return dict(demo=demo, readonly=request.state.readonly, today=now()[:10], prs=rows(Pull, "installation", "source_time"),
+            return dict(demo=demo, readonly=request.state.readonly, authenticated=request.state.authenticated,
+                        today=now()[:10], prs=rows(Pull, "installation", "source_time"),
                         runs=rows(Run, "publish_ids"), issues=rows(Issue, "snippet"),
                         comments=rows(Comment), history=rows(History), events=rows(Event))
 

@@ -1,4 +1,4 @@
-import {apiFetch,logout,setAuthorization} from './session.ts'
+import {apiFetch,logout,setAuthenticated,watchSession} from './session.ts'
 import {useEffect, useRef, useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Alert, Button, ConfigProvider, Input, Select, Skeleton, Table} from 'antd'
@@ -10,7 +10,7 @@ import {issueCounts,latestRuns,levels,matches,stages,states,statuses,types,unres
 import './style.css'
 import {AgentStatus} from './AgentStatus'
 import {Rules} from './Rules'
-import {Settings,type Session} from './Settings'
+import {Settings} from './Settings'
 import {Repositories} from './Repositories'
 
 // 页面标题与导航来自同一份定义，移动端沿用相同顺序。
@@ -28,14 +28,14 @@ const pagination={pageSize:12,showSizeChanger:false,hideOnSinglePage:true}
  * 总览、导航徽标和详情都在当前快照上投影，不维护第二份问题状态。
  * 详情使用未筛选的数据，即使修改状态使记录从列表消失，仍能看到处理历史。
  */
-function Console({data,reload,busy}:{data:Dashboard;reload:()=>Promise<void>;busy:boolean}) {
+function Console({data,reload,busy,signedIn}:{data:Dashboard;reload:(background?:boolean)=>Promise<void>;busy:boolean;signedIn:()=>void}) {
   const [page,setPage]=useState<Page>('home')
-  const [session,setSession]=useState<Session>()
-  // 身份切换后主动拉取完整数据，访客快照与管理快照不混用。
-  function signedIn(next:Session) {
-    setAuthorization(next.auth)
-    setSession(next)
-    if(!session) void reload()
+  const [leaving,setLeaving]=useState(false)
+  const [logoutError,setLogoutError]=useState(false)
+  async function signOut() {
+    setLeaving(true)
+    setLogoutError(false)
+    try {await logout()} catch {setLeaving(false);setLogoutError(true)}
   }
   const [q,setQ]=useState('')
   const [repo,setRepo]=useState<string>()
@@ -105,7 +105,7 @@ function Console({data,reload,busy}:{data:Dashboard;reload:()=>Promise<void>;bus
         {/* 后端显式标记演示模式，不能通过仓库名推断访问权限。 */}
         {data.demo&&<span className="demo">演示模式</span>}
         {/* 访客可直接浏览，管理入口与系统配置共用一个登录表单。 */}
-        {session?<Button size="small" onClick={logout}>退出登录</Button>:data.readonly&&<>
+        {data.authenticated?<Button size="small" loading={leaving} onClick={signOut}>退出登录</Button>:data.readonly&&<>
           <span className="viewer">访客只读</span>
           {page!=='settings'&&<button className="link" onClick={()=>go('settings')}>登录管理</button>}
         </>}
@@ -114,14 +114,15 @@ function Console({data,reload,busy}:{data:Dashboard;reload:()=>Promise<void>;bus
         {/* 仓库页是全局索引，点选具体仓库时再带入 PR 列表。 */}
         {page!=='repos'&&page!=='rules'&&page!=='settings'&&<Select className="repo-select" allowClear showSearch aria-label="选择仓库" placeholder="全部仓库"
           value={repo} options={repos.map(value=>({value,label:value}))} onChange={setRepo}/>}
-        {page!=='rules'&&page!=='settings'&&page!=='repos'&&<Button icon={<ArrowsClockwise size={18}/>} loading={busy} onClick={reload} aria-label="刷新数据" title="刷新数据"/>}
+        {page!=='rules'&&page!=='settings'&&page!=='repos'&&<Button icon={<ArrowsClockwise size={18}/>} loading={busy} onClick={()=>reload()} aria-label="刷新数据" title="刷新数据"/>}
       </header>
+      {logoutError&&<Alert type="error" message="未能确认退出登录，请检查网络后重试。"/>}
       {/* 只传入当前仓库的审查和问题，趋势与风险分布保持同一范围。 */}
       {home&&<Overview data={{...data,prs:selected,runs:scopedRuns,issues:scopedIssues}}
         toIssues={f=>go('issues',f)}/>}
       {home?<div className="overview-bottom">
         {/* 左侧关注全局执行队列，右侧跟随顶部仓库筛选。 */}
-        <AgentStatus onPR={setPR} reload={reload}/>
+        <AgentStatus onPR={setPR} reload={()=>reload(true)}/>
         <section className="panel recent" aria-label="最近更新的 PR">
           <div className="heading"><h2>最近更新的 PR</h2>
             <button className="link" onClick={()=>go('prs')}>查看全部 <ArrowRight/></button>
@@ -147,7 +148,7 @@ function Console({data,reload,busy}:{data:Dashboard;reload:()=>Promise<void>;bus
             })}
           </div>
         </section>
-      </div>:page==='rules'?<Rules readOnly={data.readonly}/>:page==='settings'?<Settings demo={data.demo} session={session} setSession={signedIn}/>:page==='repos'?
+      </div>:page==='rules'?<Rules readOnly={data.readonly}/>:page==='settings'?<Settings demo={data.demo} authenticated={data.authenticated} signedIn={signedIn}/>:page==='repos'?
         <Repositories demo={data.demo} readOnly={data.readonly} open={(name,toIssues)=>{
           // 仓库统计可能晚于看板快照，进入明细时同步刷新 PR 和问题。
           setRepo(name);go(toIssues?'issues':'prs');void reload()
@@ -221,25 +222,35 @@ function App(){
   const [busy,setBusy]=useState(false)
   const request=useRef(0)
   // 若手动刷新和保存重叠，较早的响应不能覆盖较新的快照。
-  async function reload() {
+  async function reload(background=false) {
     const id=++request.current
     setBusy(true)
     try {
-      const res=await apiFetch('/api/dashboard',{cache:'no-store'})
+      // 自动轮询引起的刷新不代表管理员正在使用页面。
+      const res=await apiFetch('/api/dashboard',background?{headers:{'X-Portal-Background':'1'}}:{})
       if(!res.ok) throw new Error()
       // 错误页或过期代理返回的 HTML 会在这里被捕获，避免替换有效快照。
       const snapshot=await res.json()
-      if(id===request.current){setData(snapshot);setError('')}
+      if(id===request.current){
+        setAuthenticated(snapshot.authenticated)
+        setData(snapshot)
+        setError('')
+      }
     } catch {
       if(id===request.current) setError('无法获取审查数据，请检查服务和登录凭据。')
     } finally {
       if(id===request.current) setBusy(false)
     }
   }
-  useEffect(()=>{void reload()},[])
+  function signedIn() {
+    // 即使刷新看板失败，仍可退出已建立的会话。管理数据等新快照确认后再显示。
+    setData(current=>current&&{...current,authenticated:true})
+    void reload()
+  }
+  useEffect(()=>{void reload();return watchSession()},[])
   return <>
-    {error&&<Alert banner type="error" message={error} action={<Button onClick={reload}>重新加载</Button>}/>}
-    {data?<Console data={data} reload={reload} busy={busy}/>:busy&&<Skeleton active/>}
+    {error&&<Alert banner type="error" message={error} action={<Button onClick={()=>reload()}>重新加载</Button>}/>}
+    {data?<Console data={data} reload={reload} busy={busy} signedIn={signedIn}/>:busy&&<Skeleton active/>}
   </>
 }
 
