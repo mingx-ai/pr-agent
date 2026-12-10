@@ -37,8 +37,12 @@ async function request<T>(path:string,init?:RequestInit):Promise<T> {
   return data
 }
 
-// 刷新只读本地快照。仅明确请求同步时才调用 GitHub。
-export const loadRepositories=()=>request<Inventory>('')
+// 仅管理员主动刷新时同步 GitHub，进入页面和保存配置后直接读取本地清单。
+export async function loadRepositories(refresh?:{readOnly:boolean;onSynced:(message:string)=>void}) {
+  // 先报告同步成功，后续读取失败时仍可区分两次请求的结果。
+  if(refresh&&!refresh.readOnly) refresh.onSynced((await syncRepositories()).message)
+  return request<Inventory>('').catch(()=>{throw new Error('读取仓库列表失败，请刷新重试。')})
+}
 export const syncRepositories=()=>request<{message:string}>('/sync',{method:'POST'})
 
 // 以打开表单时的版本提交，防止后台同步或另一管理员的更改被静默覆盖。

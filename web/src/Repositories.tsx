@@ -1,9 +1,9 @@
 import {useEffect,useState} from 'react'
 import {Alert,Button,Empty,Input,Modal,Pagination,Radio,Select,Skeleton,Switch,Tooltip} from 'antd'
-import {ArrowsClockwise,GithubLogo,Info,MagnifyingGlass} from '@phosphor-icons/react'
+import {ArrowsClockwise,Info,MagnifyingGlass} from '@phosphor-icons/react'
 import {stamp} from './Details'
 import {matches} from './model'
-import {completion,loadRepositories,ruleLabel,saveRepository,syncRepositories,
+import {completion,loadRepositories,ruleLabel,saveRepository,
   type Inventory,type Repository} from './repositoryApi'
 import './repositories.css'
 
@@ -23,8 +23,8 @@ export function Repositories({demo,readOnly,open}:{demo:boolean;readOnly:boolean
   const [data,setData]=useState<Inventory>()
   const [query,setQuery]=useState('')
   const [page,setPage]=useState(1)
-  // 同步与本地刷新分开指示，防止重复请求远端。
-  const [busy,setBusy]=useState<'load'|'sync'|'save'|undefined>('load')
+  // 加载、刷新和保存期间禁用按钮，避免重复请求。
+  const [busy,setBusy]=useState<'load'|'refresh'|'save'|undefined>('load')
   const [error,setError]=useState('')
   // 成功提示与失败信息分开存放，写入成功后即使刷新失败也保留结果。
   const [notice,setNotice]=useState('')
@@ -33,20 +33,20 @@ export function Repositories({demo,readOnly,open}:{demo:boolean;readOnly:boolean
   const [custom,setCustom]=useState(false)
 
   // 读写串行执行。保存或同步成功后以服务端返回的最新策略和指标为准。
-  async function update(action:'load'|'sync'|'save',row?:Repository) {
+  async function update(action:'load'|'refresh'|'save',row?:Repository) {
     setBusy(action)
     setError('')
     setNotice('')
     try {
       // 行内开关和弹窗保存共用一个版本校验接口。
-      if(action!=='load') {
-        const result=action==='sync'?await syncRepositories():await saveRepository(row!)
+      if(action==='save') {
+        const result=await saveRepository(row!)
         setNotice(result.message)
         // 失败时保留草稿；仅在服务端确认保存之后关闭弹窗。
         setEdit(undefined)
       }
-      // 写入成功后的读取失败需要单独提示，避免用户重复同步或反向切换开关。
-      setData(await loadRepositories().catch(()=>{throw new Error('读取仓库列表失败，请刷新重试。')}))
+      // 仅按钮点击携带刷新意图，访客仍可获取最新统计。
+      setData(await loadRepositories(action==='refresh'?{readOnly,onSynced:setNotice}:undefined))
     } catch(e) {
       setError(e instanceof Error?e.message:'仓库操作失败，请重试。')
     } finally {
@@ -75,16 +75,12 @@ export function Repositories({demo,readOnly,open}:{demo:boolean;readOnly:boolean
     <div className="heading">
       <div>
         <h2>GitHub 仓库{data&&<small>共 {items.length} 个 · 已开启 {items.filter(active).length} 个</small>}</h2>
-        <p className="muted">{demo?'演示模式仅模拟同步':'每 15 分钟自动同步，新仓库默认关闭审查'}
+        <p className="muted">{demo?'演示模式仅模拟同步':'授权变更时自动同步，每 15 分钟定时同步，新仓库默认关闭审查'}
           {data?.synced_at?' · 上次同步 '+stamp(data.synced_at):' · 尚未同步'}</p>
       </div>
-      {/* 分离刷新统计和远端同步，避免意外消耗 GitHub API 配额。 */}
-      <div className="row">
-        <Button icon={<ArrowsClockwise size={18}/>} aria-label="刷新仓库统计" title="刷新仓库统计"
-          loading={busy==='load'} disabled={!!busy} onClick={()=>update('load')}/>
-        <Button type="primary" icon={<GithubLogo size={18}/>} loading={busy==='sync'}
-          disabled={readOnly||!!busy} onClick={()=>update('sync')}>从 GitHub 同步</Button>
-      </div>
+      {/* 单一入口明确显示当前身份能执行的操作。 */}
+      <Button type="primary" icon={<ArrowsClockwise size={18}/>} loading={busy==='load'||busy==='refresh'}
+        disabled={!!busy} onClick={()=>update('refresh')}>{readOnly?'刷新仓库统计':'从 GitHub 刷新'}</Button>
     </div>
     {/* 同步失败时保留上次成功的仓库列表及质量统计。 */}
     {!edit&&alert}

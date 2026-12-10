@@ -73,7 +73,7 @@ docker compose logs --tail=60 worker
 
 ### 同步并开启代码仓库
 
-1. 保存系统配置后，在「代码仓库」点击「从 GitHub 同步」。Worker 每分钟检查一次，首次启动和系统配置变化后会提前同步，平时每 15 分钟同步一次。同步使用 [GitHub App 安装列表](https://docs.github.com/en/rest/apps/apps#list-installations-for-the-authenticated-app) 和 [每个安装的授权仓库](https://docs.github.com/en/rest/apps/installations#list-repositories-accessible-to-the-app-installation)，不需要为每个项目创建应用。
+1. 保存系统配置后，管理员在「代码仓库」点击「从 GitHub 刷新」，同步授权清单并更新统计。访客只能刷新已同步的统计。收到 GitHub 的 `installation_repositories` 新增或移除授权事件后，服务会立即在后台重新拉取清单。Webhook 日志中的 `sync_requested` 表示已请求同步，结果以仓库页的上次同步时间和错误提示为准。Worker 每分钟检查一次，首次启动和系统配置变化后会提前同步，平时每 15 分钟同步一次。同步使用 [GitHub App 安装列表](https://docs.github.com/en/rest/apps/apps#list-installations-for-the-authenticated-app) 和 [每个安装的授权仓库](https://docs.github.com/en/rest/apps/installations#list-repositories-accessible-to-the-app-installation)，不需要为每个项目创建应用。
 2. **新发现的仓库默认关闭自动审查**，没有 PR 的仓库也会显示。找到测试仓库，点「配置」选择审查规范，开启自动审查并保存。首次升级时保留有历史 PR 的仓库原有行为。同步失败会保留上次成功清单，取消授权会停用审查并保留历史。重新授权后需手动开启。
 3. 规范可选「跟随全局」「自选规范」「仅内置规范」。自选项只应用仍存在且已启用的规则，停用后不再用于新轮次。所有仓库统一使用「系统配置 → 大模型」中的 API 地址、API Key 和模型名称。升级前保存的仓库模型名称不再生效，无需逐个清除。
 4. 开关控制后续事件和待领取的任务。已执行中的审查继续完成。关闭期间仍会更新已授权范围内的 PR 和讨论状态。再次开启不会补跑旧 PR，可推送新提交触发审查。

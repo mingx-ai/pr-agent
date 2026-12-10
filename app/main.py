@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.security import HTTPBasic
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -13,7 +13,7 @@ from sqlalchemy import select
 
 from .db import Comment, Event, History, Issue, Pull, Run, change, connect, fields, now
 from .hooks import receive
-from .repositories import register_repositories
+from .repositories import register_repositories, synchronize
 from .settings import allowed, register_settings, stored
 from .rules import register_rules
 from .activity import register_activity
@@ -69,7 +69,7 @@ def create_app(db=None, *, demo=False):
 
     # 202 表示事件已受理，审查结果仍需等待后台任务完成。
     @app.post("/webhook", status_code=202)
-    async def webhook(request: Request):
+    async def webhook(request: Request, background: BackgroundTasks):
         # 同一次投递使用相同版本的签名密钥和仓库范围。
         config = None if demo else stored(db)
         secret = config["webhook_secret"] if config else os.getenv("WEBHOOK_SECRET")
@@ -91,10 +91,15 @@ def create_app(db=None, *, demo=False):
         try:
             # 退出上下文时统一提交；字段解析失败会同时撤销投递记录和任务。
             payload = json.loads(raw)
-            if not allowed(config, payload.get("repository", {}).get("full_name", "")):
+            # 授权变更属于整个安装，没有单个仓库名。各仓库的审查仍受允许列表约束。
+            if event != "installation_repositories" and not allowed(config, payload.get("repository", {}).get("full_name", "")):
                 return {"status": "ignored"}
             with db.begin() as s:
-                return {"status": receive(s, delivery, event, payload)}
+                status = receive(s, delivery, event, payload)
+            # 先提交投递记录并返回 202，再在线程池中拉取授权清单。
+            if status == "sync_requested":
+                background.add_task(synchronize, db, automatic=True)
+            return {"status": status}
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             # 仅返回错误类别，避免把含私有仓库内容的原始消息回显给请求方。
             raise HTTPException(400, "事件字段无效") from exc

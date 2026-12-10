@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {completion,ruleLabel,saveRepository,syncRepositories} from '../src/repositoryApi.ts'
+import {completion,loadRepositories,ruleLabel,saveRepository,syncRepositories} from '../src/repositoryApi.ts'
 
 // 零个样本与已经执行但全部失败具有不同含义。
 test('完整审查率只包含产生结论的轮次，缺少样本时不显示百分比',()=>{
@@ -38,4 +38,24 @@ test('仓库开关只提交策略与版本，不泄漏统计字段，保留空�
     ['/api/repositories/32','PUT',{enabled:true,version:4,rule_ids:[]}],
     ['/api/repositories/sync','POST',null],
   ])
+})
+
+// 管理员必须等同步完成再获取新清单，访客和首次进入页面均不请求同步。
+test('仓库刷新按权限同步，首次加载只读本地列表',async t=>{
+  const requests:string[]=[]
+  const notices:string[]=[]
+  t.mock.method(globalThis,'fetch',async(url:string,init:RequestInit)=>{
+    requests.push((init.method??'GET')+' '+url)
+    return Response.json(init.method==='POST'?{message:'已同步'}:{items:[]})
+  })
+  const onSynced=(message:string)=>notices.push(message)
+  await loadRepositories()
+  await loadRepositories({readOnly:true,onSynced})
+  assert.deepEqual(requests,['GET /api/repositories','GET /api/repositories'])
+  assert.deepEqual(notices,[])
+  // 管理员手动刷新后只发起一次同步，并保留服务端返回的成功提示。
+  const inventory=await loadRepositories({readOnly:false,onSynced})
+  assert.deepEqual(requests.slice(2),['POST /api/repositories/sync','GET /api/repositories'])
+  assert.deepEqual(notices,['已同步'])
+  assert.deepEqual(inventory.items,[])
 })

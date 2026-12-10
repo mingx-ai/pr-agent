@@ -185,3 +185,51 @@ def test_reused_name(api, monkeypatch):
     assert new["name"] == A["name"] and not new["enabled"]
     assert new["prs"] == 0 and new["rule_ids"] is None
     assert next(r for r in rows if r["id"] == row["id"])["prs"] == 1
+
+
+def installation_event(api, action, delivery, secret=b"secret"):
+    # 安装范围变更没有顶层 repository，仓库清单必须从 GitHub 重新获取。
+    raw = json.dumps({"action":action, "installation":{"id":10}}).encode()
+    return api.post("/webhook", content=raw, headers={"x-github-event":"installation_repositories",
+        "x-github-delivery":delivery, "x-hub-signature-256":"sha256="+hmac.new(
+            secret, raw, "sha256").hexdigest()})
+
+
+def test_installation_resync(api, monkeypatch):
+    # 即使设置了允许列表、刚完成过同步，增删授权也应立即刷新。
+    monkeypatch.setattr(main, "stored", lambda db: {"repositories":[A["name"]], "webhook_secret":"secret"})
+    remote, calls = [A], []
+    monkeypatch.setattr(github, "list_repositories", lambda c: calls.append(1) or remote)
+    assert api.post(URL+"/sync").is_success
+    remote.append(B)
+    assert installation_event(api, "added", "add").json()["status"] == "sync_requested"
+    one, two = api.get(URL).json()["items"]
+    assert two["authorized"] and not two["enabled"]
+    assert edit(api, one, enabled=True).is_success
+    # 重投不重复请求 GitHub，撤权会保留历史并关闭审查。
+    assert installation_event(api, "added", "add").json()["status"] == "duplicate"
+    remote.remove(A)
+    assert installation_event(api, "removed", "remove").status_code == 202
+    one = api.get(URL).json()["items"][0]
+    assert not one["authorized"] and not one["enabled"]
+    assert len(calls) == 3
+
+
+def test_installation_event_guard(api, monkeypatch):
+    # 无效签名及无关动作都不能触发网络访问。
+    monkeypatch.setattr(github, "list_repositories", lambda c: pytest.fail("unexpected sync"))
+    assert installation_event(api, "added", "invalid", b"wrong").status_code == 401
+    assert installation_event(api, "other", "other").json()["status"] == "ignored"
+
+
+def test_installation_sync_recovery(api, monkeypatch):
+    # 模拟响应发出后服务重启，跳过后台任务。定时检查应立即补拉且只补一次。
+    assert api.post(URL+"/sync").is_success
+    monkeypatch.setattr(main.BackgroundTasks, "add_task", lambda *args, **kwargs: None)
+    assert installation_event(api, "removed", "interrupted").status_code == 202
+    calls = []
+    monkeypatch.setattr(github, "list_repositories", lambda c: calls.append(1) or [A])
+    repositories.synchronize(api.db, automatic=True)
+    repositories.synchronize(api.db, automatic=True)
+    assert len(calls) == 1
+    assert not api.get(URL).json()["items"][1]["authorized"]

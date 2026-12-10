@@ -28,6 +28,11 @@ def receive(s, delivery, event, body):
     # 保留未处理事件的投递信息，便于排查收到消息却没有启动审查的原因。
     log = Event(id=delivery, repo=repo, event=event, action=action, status="ignored")
     s.add(log)
+    if event == "installation_repositories" and action in {"added", "removed"}:
+        # 清除同步间隔限制。即使响应后进程退出，下一次定时检查也会补拉。
+        s.get(SyncState, 1, with_for_update=True).attempted_at = ""
+        log.status = "sync_requested"
+        return log.status
     # 仓库名后续会拼入 API 路径，只接受所有者和仓库名两段。
     if not number or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
         return log.status
