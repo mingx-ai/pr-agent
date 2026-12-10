@@ -28,7 +28,7 @@ def test_resume_after_invalid_batch(tmp_path, monkeypatch, changed):
         row["id"]: dict(id=99, html_url="https://example.invalid/comment", body="风险") for row in rows}
     calls = []
 
-    def completion(messages, config, timeout):
+    def completion(messages, config, timeout, truncated=False):
         item, = json.loads(next(m["content"] for m in messages if m["role"] == "user"))
         path = item["path"]
         calls.append(path)

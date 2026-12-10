@@ -96,3 +96,20 @@ def test_deepseek_review_budget(upstream):
     config = dict(CONFIG, model="deepseek/deepseek-flash")
     reviewer.review([dict(filename="a.py", patch="@@ -0,0 +1 @@\n+pass")], [], None, config=config)
     assert json.loads(requests[0].content)["max_tokens"] == 8192
+
+
+def test_flash_length_retry_reserves_room_for_json(upstream, monkeypatch):
+    # 兼容服务的推理和最终 JSON 可能共用预算，截断后重试应改变策略。
+    _, requests = upstream
+    send = httpx.HTTPTransport.handle_request
+    def truncate_once(self, request):
+        response = send(self, request)
+        if len(requests) == 1:
+            return httpx.Response(200, json={"choices":[{"finish_reason":"length"}]})
+        return response
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", truncate_once)
+    config = dict(CONFIG, model="deepseek/deepseek-flash")
+    reviewer.review([dict(filename="a.py", patch="@@ -0,0 +1 @@\n+pass")], [], None, config=config)
+    payloads = [json.loads(r.content) for r in requests]
+    assert payloads[0]["reasoning_effort"] == "low"
+    assert payloads[1]["thinking"] == {"type":"disabled"}

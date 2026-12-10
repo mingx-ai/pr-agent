@@ -135,7 +135,7 @@ def validate_base_url(url: str) -> None:
         raise ValueError("请填写公网 HTTPS API 地址，不含认证信息、查询参数或片段") from None
 
 
-def _completion(messages, config, timeout):
+def _completion(messages, config, timeout, truncated=False):
     # 只有从未保存页面配置的部署才继续使用原有环境变量。
     if config is None:
         base, key, model = (os.getenv(k, "").strip() for k in ("AI_BASE_URL", "AI_API_KEY", "AI_MODEL"))
@@ -148,8 +148,13 @@ def _completion(messages, config, timeout):
     headers = {"Authorization": "Bearer " + key}
     payload = {"model": model, "response_format": {"type": "json_object"}, "messages": messages}
     # 兼容网关的默认输出额度可能在模型生成完整 JSON 前耗尽。探测请求沿用默认值。
-    if model.lower().split("/")[-1].startswith("deepseek-") and messages[0]["role"] == "system":
+    if model.lower().split("/")[-1].startswith(("deepseek-flash", "deepseek-v4-flash")) and messages[0]["role"] == "system":
         payload["max_tokens"] = 8192
+        # Flash 推理与最终答案共享额度。截断时优先让重试生成完整的结构化结果。
+        if truncated:
+            payload["thinking"] = {"type": "disabled"}
+        else:
+            payload["reasoning_effort"] = "low"
     if config is None:
         # 保留运维在环境中设置的内网服务和代理，管理页面不能指定该分支。
         response = httpx.post(url, timeout=timeout, headers=headers, json=payload)
@@ -195,6 +200,9 @@ def check_model(config: dict) -> str:
     return "连接成功，模型已返回有效的 JSON 对话结果"
 
 
+TRUNCATED = "模型输出达到长度上限，回复被截断"
+
+
 class ReplyError(ValueError):
     """可重试的回复格式错误。只允许使用固定文本，不能拼接上游响应。"""
 
@@ -211,7 +219,7 @@ def _ask(content, rules, *, config=None, usage=None, retry_reason=""):
                    + json.dumps(rules, ensure_ascii=False))
     try:
         body = _completion([{"role": "system", "content": prompt}, {"role": "user", "content": content}],
-                           config, 90)
+                           config, 90, retry_reason == TRUNCATED)
     except (json.JSONDecodeError, UnicodeDecodeError):
         raise ReplyError("模型接口响应不是有效 JSON") from None
     if not isinstance(body, dict):
@@ -232,7 +240,7 @@ def _ask(content, rules, *, config=None, usage=None, retry_reason=""):
     choice = choices[0]
     # 被截断的回复即使能解析成 JSON 也不能当成成功。
     if choice.get("finish_reason") == "length":
-        raise ReplyError("模型输出达到长度上限，回复被截断")
+        raise ReplyError(TRUNCATED)
     if choice.get("finish_reason", "stop") != "stop":
         raise ReplyError("模型未正常结束（finish_reason）")
     message = choice.get("message")
