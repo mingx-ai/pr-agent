@@ -533,7 +533,6 @@ def review(files: list[dict], previous: list[dict], delta: list[dict] | None, *,
                 partial = True
         if not reportable and not old:
             continue
-        scope[path] = reportable
         patch = _numbered_patch(file["patch"], added, reportable)
         for item, allowed, prior_items in _parts(path, patch, reportable, old):
             if len(item) + 2 > MAX_CHARS:
@@ -541,18 +540,17 @@ def review(files: list[dict], previous: list[dict], delta: list[dict] | None, *,
                 continue
             if not batches or size + len(item) + 1 > MAX_CHARS:
                 if len(batches) == MAX_BATCHES:
+                    # 当前片段放不下，后续较小的变更仍可能放进最后一批。
                     partial = True
-                    break
+                    continue
                 batches.append(([], {}, {}))
                 size = 1
+            scope[path] = reportable
             items, lines, evidence = batches[-1]
             items.append(item)
             size += len(item) + 1
             lines.setdefault(path, {}).update(allowed)
             evidence.update({i["id"]: proofs[i["id"]] for i in prior_items})
-        else:
-            continue
-        break
 
     issues, checks, summaries = [], [], []
     tokens = 0

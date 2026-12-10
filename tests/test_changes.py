@@ -153,3 +153,26 @@ def test_large_history_keeps_each_reviewable_issue(monkeypatch, middle_size, exp
     result = reviewer.review([delta], previous, [delta])
     assert [(c["id"], c["verdict"]) for c in result["checks"]] == [(i, "fixed") for i in expected]
     assert result["partial"] == (len(expected) < len(previous))
+
+
+@pytest.mark.parametrize("limit, expected", [(3, ["a.py", "b.py", "c.py"]), (1, ["a.py", "c.py"])])
+def test_batch_limit_keeps_later_files_that_fit(monkeypatch, limit, expected):
+    # a 和 c 可同批，b 单独能放下，但无法与其他文件同批。
+    monkeypatch.setattr(reviewer, "MAX_CHARS", 230)
+    monkeypatch.setattr(reviewer, "MAX_BATCHES", limit)
+    files = [dict(filename=name, patch="@@ -0,0 +1 @@\n+" + "x" * size)
+             for name, size in [("a.py", 10), ("b.py", 100), ("c.py", 10)]]
+    batches = []
+
+    def reply(messages, *args):
+        body = messages[1]["content"]
+        assert len(body) <= reviewer.MAX_CHARS
+        batches.append([item["path"] for item in json.loads(body)])
+        content = json.dumps(dict(issues=[], checks=[], summary="ok"))
+        return dict(choices=[dict(message=dict(content=content))])
+
+    monkeypatch.setattr(reviewer, "_completion", reply)
+    result = reviewer.review(files, [], None)
+    assert [path for batch in batches for path in batch] == expected
+    assert len(batches) == limit
+    assert result["partial"] == (len(expected) < len(files))
