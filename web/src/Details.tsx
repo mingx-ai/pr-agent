@@ -1,13 +1,11 @@
+import {IssueCode} from './IssueCode'
+import './issueDetail.css'
 import {apiFetch} from './session.ts'
-import {useState, type ReactNode} from 'react'
+import {useEffect, useState, type ReactNode} from 'react'
 import {Alert, Button, Drawer, Empty, Input, Select, Tabs, Timeline} from 'antd'
-import {ArrowSquareOut, GitCommit} from '@phosphor-icons/react'
-import {commentText, issueCounts, levels, stages, statuses, types, type Dashboard, type Issue, type PR, type Status} from './model'
-
-// 服务器统一返回北京时间。列表省略年份，详情保留年份方便追溯。
-export const stamp=(iso:string)=>iso.slice(0,16).replace('T',' ')
-// 提交值保留英文枚举，中文仅用于展示。
-export const options=(dict:Record<string,string>)=>Object.entries(dict).map(([value,label])=>({value,label}))
+import {ArrowSquareOut, ChatCircleText, ClockCounterClockwise, GitCommit, LockSimple} from '@phosphor-icons/react'
+import {commentText, issueCounts, issueThread, levels, stages, statuses, types, type Dashboard, type Issue, type PR, type Status} from './model'
+import {options, stamp} from './format'
 
 // 仅允许进入 github.com 的 HTTPS 链接；仓库提交中的文本不解析为 HTML。
 export function External({url,children}:{url:string;children:ReactNode}) {
@@ -88,10 +86,10 @@ export function PullDetail({data,pr,close,open,reload}:Shared & {pr:PR;open:(id:
   const findings=issues.map(i=><article key={i.id}>
     <div className="row"><span className={'pill '+i.severity}>{levels[i.severity]}</span>
       <button className="text-button" onClick={()=>open(i.id)}>{i.title}</button></div>
-    <p className="muted">{data.readonly?'登录后查看位置':i.path+':'+i.line}</p>
+    {i.path&&<p className="muted">{i.path}:{i.line}</p>}
     <div className="row"><span className={'pill decision-state '+i.status}>{statuses[i.status]}</span>
-      {i.thread_resolved?'对话已解决':'对话未解决'} · {data.comments.filter(c=>c.issue_id===i.id).length} 条评论
-      <button className="link" onClick={()=>open(i.id)}>处理详情</button></div>
+      {i.thread_resolved?'对话已解决':'对话未解决'} · {i.comment_count??0} 条评论
+      <button className="link" onClick={()=>open(i.id)}>{data.readonly?'查看详情':'处理详情'}</button></div>
   </article>)
   return <Drawer open onClose={close} title={pr.repo+' #'+pr.number} width={620}>
     <h2>{pr.title}</h2>
@@ -111,14 +109,37 @@ export function PullDetail({data,pr,close,open,reload}:Shared & {pr:PR;open:(id:
  * 在提交成功之前，顶部展示原状态，下拉框展示拟提交状态。
  * 标为误报或已接受风险的问题允许重新开启，历史记录继续保留。
  */
-export function IssueDetail({data,issue:i,close,reload}:Shared & {issue:Issue}) {
+type Detail=Pick<Dashboard,'comments'|'history'> & {issue:Issue}
+
+export function IssueDetail({data,issue,close,reload}:Shared & {issue:Issue}) {
+  const [detail,setDetail]=useState<Detail>()
+  const [failure,setFailure]=useState(0)
+  const [retry,setRetry]=useState(0)
+  useEffect(()=>{
+    const controller=new AbortController()
+    async function read(){
+      setFailure(0)
+      try {
+        const res=await apiFetch('/api/issues/'+issue.id,{signal:controller.signal})
+        if(!res.ok) {
+          if(!controller.signal.aborted){setDetail(undefined);setFailure(res.status)}
+          return
+        }
+        const result=await res.json()
+        if(!controller.signal.aborted) setDetail(result)
+      } catch {if(!controller.signal.aborted){setDetail(undefined);setFailure(503)}}
+    }
+    void read()
+    return ()=>controller.abort()
+  },[issue.id,issue.updated_at,data.readonly,retry])
+  const i=detail?.issue??issue
   const [status,setStatus]=useState<Status>(i.status)
   const [reason,setReason]=useState('')
   const [busy,setBusy]=useState(false)
   const [error,setError]=useState('')
   // 评论按对话顺序阅读，处理历史优先显示最近一次判定。
-  const comments=data.comments.filter(c=>c.issue_id===i.id).sort((a,b)=>a.created_at.localeCompare(b.created_at))
-  const history=data.history.filter(h=>h.issue_id===i.id).sort((a,b)=>b.created_at.localeCompare(a.created_at))
+  const {root,replies}=issueThread(detail?.comments??[],i)
+  const history=[...(detail?.history??[])].sort((a,b)=>b.created_at.localeCompare(a.created_at))
   // 保存后重新拉取问题、时间线和概览，禁止重复提交同一次变更。
   async function save() {
     setBusy(true)
@@ -131,33 +152,61 @@ export function IssueDetail({data,issue:i,close,reload}:Shared & {issue:Issue}) 
     }catch(e){setError((e as Error).message)}
     finally{setBusy(false)}
   }
-  return <Drawer open onClose={close} title={'问题详情 #'+i.id} width={560}>
-    <div className="row"><span className={'pill '+i.severity}>{levels[i.severity]}</span>{types[i.type]}
-      <span className={'pill decision-state '+i.status}>{statuses[i.status]}</span>
-      <External url={i.comment_url}>GitHub 评论</External></div>
-    <h2 className="issue-title">{i.title}</h2>
-    <code>{data.readonly?'登录后查看位置':i.path+':'+i.line}</code>
-    <p>{i.description}</p>
-    {i.suggestion&&<><h3>修复建议</h3><p>{i.suggestion}</p></>}
-    {/* 没有模型复核依据时不生成推测性的修复结论。 */}
-    {i.verification&&<><h3>复核依据</h3><p>{i.verification}</p></>}
-    {/* 访客只能查看服务器提供的状态，不能提交新判定。 */}
-    {!data.readonly&&<article className="decision">
+  return <Drawer open onClose={close} title={'问题详情 #'+i.id} width="min(840px, 100vw)" rootClassName="issue-drawer"
+    extra={<div className="row"><span className={'pill decision-state '+i.status}>{statuses[i.status]}</span>
+      <External url={i.comment_url}>GitHub 评论</External></div>}>
+    {failure===401?<div className="private-note"><LockSimple size={17}/>该仓库未确认公开，请登录管理后查看问题详情。</div>
+     :failure?<Alert type="warning" message="暂时无法读取问题详情" action={<Button onClick={()=>setRetry(retry+1)}>重试</Button>}/>
+     :!detail?<p role="status">正在加载问题详情…</p>:<>
+    <div className="review-thread">
+      <IssueCode key={i.id} issue={i}/>
+      <div className="review-entry">
+        <div className="byline">
+          <img src="/mark.svg" alt=""/>
+          <b>{root?.author?.replace(/\[bot\]$/,'')||'PR Agent'}</b>
+          <span className="bot-label">Bot</span>
+          <time>{stamp(root?.created_at||i.created_at)}</time>
+        </div>
+        <h2 className="review-title"><span className={'pill '+i.severity}>{levels[i.severity]}</span>
+          <span>{types[i.type]}</span><span className="title-divider"/> {i.title}</h2>
+          <h3>问题描述</h3><ReviewText text={i.description}/>
+          {i.suggestion&&<><h3>修复建议</h3><ReviewText text={i.suggestion}/></>}
+          {i.verification&&<><h3>复核依据</h3><ReviewText text={i.verification}/></>}
+      </div>
+      <div className="discussion-bar">
+        <ChatCircleText size={17}/>GitHub 对话
+        <span>{replies.length} 条回复</span>
+        <span className="spacer"/>{!i.comment_id?'未发布行评':i.thread_resolved?'已解决':'未解决'}
+      </div>
+      {replies.map(c=><div className="review-entry reply" key={c.id}>
+        <div className="byline">
+          <span className="reply-avatar" aria-hidden>{c.author.slice(0,1).toUpperCase()}</span>
+          <b>{c.author}</b><time>{stamp(c.created_at)}</time>
+          <span className="spacer"/><External url={c.url}>原文</External>
+        </div>
+        <ReviewText text={commentText(c.body)}/>
+      </div>)}
+    </div>
+    {!data.readonly&&<section className="issue-action">
       <h3>处理状态</h3>
-      {/* 与 Decision.reason 的上限保持一致，避免保存时才发现文本超长。 */}
-      <Input.TextArea aria-label="处理原因" placeholder="填写处理原因（选填）" maxLength={500} rows={2} value={reason} onChange={e=>setReason(e.target.value)}/>
+      <Input.TextArea aria-label="处理原因" placeholder="填写处理原因（选填）" maxLength={500} autoSize={{minRows:2,maxRows:5}}
+        value={reason} onChange={e=>setReason(e.target.value)}/>
       <div className="row"><Select aria-label="处理状态" value={status} options={options(statuses)} onChange={setStatus}/>
         <Button type="primary" disabled={status===i.status} loading={busy} onClick={save}>保存状态</Button></div>
       {error&&<Alert type="error" message={error}/>}
-    </article>}
-    {/* 将 GitHub 回复和系统处理历史并列。关闭评论线程不会隐藏仍未修复的问题。 */}
-    <h3>GitHub 对话 · {i.thread_resolved?'已解决':'未解决'}</h3>
-    {comments.length===0&&<p className="muted">暂无评论</p>}
-    {/* 显示评论原文与时间。演示数据没有真实外链，也应保留时间戳。 */}
-    {comments.map(c=><article key={c.id}><b>{c.author}</b> <span className="muted">{stamp(c.created_at)}</span> <External url={c.url}>原文</External><p>{commentText(c.body)}</p></article>)}
-    <h3>处理历史</h3>
-    {!history.length&&<p className="muted">暂无状态变更</p>}
-    {/* 同一状态可能多次出现，不能按 status 去重，否则会丢失复核依据。 */}
-    <Timeline items={history.map(h=>({children:<><b>{statuses[h.status]}</b> · {stamp(h.created_at)}<p>{h.reason}</p></>}))}/>
+    </section>}
+    <details className="issue-history">
+      <summary><ClockCounterClockwise size={17}/>处理历史（{history.length}）</summary>
+      {!history.length&&<p className="muted">暂无状态变更</p>}
+      <Timeline items={history.map(h=>({children:<><b>{statuses[h.status]}</b> · {stamp(h.created_at)}
+        {h.reason&&<p>{h.reason}</p>}</>}))}/>
+    </details>
+    </>}
   </Drawer>
+}
+
+// 保留模型和回复中的原始段落，常见的行内代码只做文本样式处理。
+function ReviewText({text}:{text:string}) {
+  return <>{text.split(/(?<=[。；])(?=触发条件：|实际行为：|预期行为：|影响：|修复建议：)/).map((line,n)=>
+    <p key={n}>{line.split(/(`[^`\n]+`)/g).map((part,index)=>index%2?<code key={index}>{part.slice(1,-1)}</code>:part)}</p>)}</>
 }

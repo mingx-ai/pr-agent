@@ -1,7 +1,7 @@
 import {useEffect,useState} from 'react'
 import {Alert,Button,Empty,Input,Modal,Pagination,Radio,Select,Skeleton,Switch,Tooltip} from 'antd'
 import {ArrowsClockwise,Info,MagnifyingGlass} from '@phosphor-icons/react'
-import {stamp} from './Details'
+import {stamp} from './format'
 import {matches} from './model'
 import {completion,loadRepositories,ruleLabel,saveRepository,
   type Inventory,type Repository} from './repositoryApi'

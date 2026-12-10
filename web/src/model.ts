@@ -32,7 +32,7 @@ export type Run = {
 export type Issue = {
   id:number; pr_id:number; path:string; line:number; title:string; description:string
   suggestion:string; severity:Severity; type:keyof typeof types; status:Status
-  verification:string; thread_resolved:boolean; comment_url:string; created_at:string; updated_at:string
+  verification:string; thread_resolved:boolean; comment_count?:number; comment_id?:number|null; comment_url:string; created_at:string; updated_at:string
 }
 // 以同一个快照渲染列表、图表和详情，避免局部刷新后数据不一致。
 export type Dashboard = {
@@ -122,4 +122,13 @@ export function commentText(body:string) {
   const marker=/^<!-- mr-agent:[0-9a-f]{40}:\d+ -->\r?\n\r?\n/i
   // 发布端为安全展示统一增加四个空格；仅撤销这一层缩进，保留代码的相对缩进。
   return marker.test(body)?body.replace(marker,'').replace(/^    /gm,''):body
+}
+
+// 根行评已由结构化问题展示。只按 GitHub ID 排除，保留机器人后续回复。
+export function issueThread(comments:Dashboard['comments'], issue:Pick<Issue,'id'|'comment_id'>) {
+  const thread=comments.filter(c=>c.issue_id===issue.id)
+  return {
+    root:thread.find(c=>c.id===issue.comment_id),
+    replies:thread.filter(c=>c.id!==issue.comment_id).sort((a,b)=>a.created_at.localeCompare(b.created_at))
+  }
 }

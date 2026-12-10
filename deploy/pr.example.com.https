@@ -7,6 +7,12 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/pr.example.com/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
 
+    gzip on;
+    gzip_vary on;
+    gzip_min_length 1024;
+    gzip_comp_level 5;
+    gzip_types text/javascript application/javascript text/css application/json image/svg+xml;
+
     location = /webhook {
         if ($request_method != POST) { return 405; }
         # GitHub 的事件上限为 25 MB，保留请求原始字节供 API 验签。
@@ -25,6 +31,16 @@ server {
     add_header X-Robots-Tag "noindex, nofollow" always;
     add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
     location = /health { return 404; }
+    location ~ ^/assets/.+-[a-zA-Z0-9_-]+\.(js|css)$ {
+        limit_req zone=pr_dashboard burst=40 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:18472;
+        proxy_set_header Host pr.example.com;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header Authorization $http_authorization;
+        expires 30d;
+    }
     location / {
         limit_req zone=pr_dashboard burst=40 nodelay;
         limit_req_status 429;
