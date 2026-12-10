@@ -147,6 +147,9 @@ def _completion(messages, config, timeout):
     url = base.rstrip("/") + "/chat/completions"
     headers = {"Authorization": "Bearer " + key}
     payload = {"model": model, "response_format": {"type": "json_object"}, "messages": messages}
+    # 兼容网关的默认输出额度可能在模型生成完整 JSON 前耗尽。探测请求沿用默认值。
+    if model.lower().split("/")[-1].startswith("deepseek-") and messages[0]["role"] == "system":
+        payload["max_tokens"] = 8192
     if config is None:
         # 保留运维在环境中设置的内网服务和代理，管理页面不能指定该分支。
         response = httpx.post(url, timeout=timeout, headers=headers, json=payload)

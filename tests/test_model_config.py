@@ -43,7 +43,6 @@ def upstream(monkeypatch):
         assert request.extensions["sni_hostname"] == "model.example"
         # 两条调用路径都必须使用页面选择的密钥和模型。
         assert request.headers["authorization"] == "Bearer never-print"
-        assert json.loads(request.content)["model"] == "selected"
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(report)}}]})
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
@@ -60,6 +59,8 @@ def test_probe_and_review_use_config(upstream, monkeypatch):
     file = dict(filename="example.py", patch="@@ -0,0 +1 @@\n+secret_code")
     assert reviewer.review([file], [], None, config=CONFIG)["summary"] == "已完成"
     assert b"secret_code" in requests[1].content
+    assert all(json.loads(r.content)["model"] == "selected" for r in requests)
+    assert all("max_tokens" not in json.loads(r.content) for r in requests)
 
 
 def test_mixed_dns_rejected(upstream):
@@ -87,3 +88,11 @@ def test_probe_rejects_failed_or_malformed_reply(upstream, monkeypatch, code):
         reviewer.check_model(CONFIG)
     assert CONFIG["api_key"] not in str(error.value)
     assert len(requests) == 1
+
+
+def test_deepseek_review_budget(upstream):
+    # 兼容网关可能使用过小的默认输出上限；完整审查要给推理和 JSON 留出空间。
+    _, requests = upstream
+    config = dict(CONFIG, model="deepseek/deepseek-flash")
+    reviewer.review([dict(filename="a.py", patch="@@ -0,0 +1 @@\n+pass")], [], None, config=config)
+    assert json.loads(requests[0].content)["max_tokens"] == 8192
