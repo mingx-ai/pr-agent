@@ -134,3 +134,22 @@ def test_correction_visible_without_copying_code_into_summary(monkeypatch):
     result = reviewer.review([FILE], [], None)
     assert result["issues"][0]["line"] == 8 and not result["partial"]
     assert "纠正 1 条" in result["summary"] and "guard()" not in result["summary"]
+
+
+@pytest.mark.parametrize("middle_size, expected", [(60, [1, 2, 3]), (500, [1, 3])])
+def test_large_history_keeps_each_reviewable_issue(monkeypatch, middle_size, expected):
+    monkeypatch.setattr(reviewer, "MAX_CHARS", 300)
+    previous = [dict(OLD, id=i, description="x" * size) for i, size in enumerate([60, middle_size, 60], 1)]
+    delta = dict(FILE, patch="@@ -8 +8 @@\n-divide()\n+guard()")
+
+    def reply(messages, *args):
+        body = messages[1]["content"]
+        assert len(body) <= reviewer.MAX_CHARS
+        checks = [dict(FIX, id=p["id"]) for item in json.loads(body) for p in item["previous"]]
+        content = json.dumps(dict(issues=[], checks=checks, summary="ok"))
+        return dict(choices=[dict(message=dict(content=content))])
+
+    monkeypatch.setattr(reviewer, "_completion", reply)
+    result = reviewer.review([delta], previous, [delta])
+    assert [(c["id"], c["verdict"]) for c in result["checks"]] == [(i, "fixed") for i in expected]
+    assert result["partial"] == (len(expected) < len(previous))

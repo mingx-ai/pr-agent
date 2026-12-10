@@ -39,3 +39,21 @@ def test_exact_match_preserves_duplicate_position_and_unary_plus():
     assert check(20, "+total")[0][0]["snippet"] == "+total"
     assert check(21, "+total")[0][0]["line"] == 20
     assert not check(12, "return a / b", "missing.py")[0]
+
+
+@pytest.mark.parametrize("prefix", ["+ ", "+[12] "])
+def test_literal_and_prefixed_candidates_are_ambiguous(prefix):
+    lines = {12: "total", 20: prefix + "total"}
+    assert reviewer._anchor(lines, 12, prefix + "total") is None
+    assert reviewer._anchor(lines, 20, prefix + "total") == 20
+
+
+@pytest.mark.parametrize("scope", [{}, {"b.py": {12: "other()"}}])
+def test_missing_scope_only_filters_affected_issue(scope):
+    issue = check(12, "return a / b")[0][0]
+    other = dict(issue, path="b.py", snippet="other()")
+    lines = {"a.py": {12: issue["snippet"]}, "b.py": {12: other["snippet"]}}
+    reply = dict(issues=[issue, other], checks=[], summary="")
+    issues, _, _, warnings = reviewer._validate(reply, lines, {}, scope)
+    assert issues == ([other] if scope else [])
+    assert len(warnings) == 2 - len(issues)

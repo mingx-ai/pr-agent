@@ -9,8 +9,11 @@ from app import main, pipeline, reviewer
 from app.db import Issue, Pull, ReviewBatch, Run, connect
 
 
-@pytest.mark.parametrize("changed", [False, True])
-def test_resume_after_invalid_batch(tmp_path, monkeypatch, changed):
+@pytest.mark.parametrize("retry_code, expected_calls, expected_tokens", [
+    ("return a / b", ["b.py"], 44),
+    ("return c / d", ["a.py", "b.py"], 55),
+])
+def test_resume_after_invalid_batch(tmp_path, monkeypatch, retry_code, expected_calls, expected_tokens):
     url = "sqlite:///" + str(tmp_path / "resume.db")
     db = connect(url)
     with db.begin() as s:
@@ -56,20 +59,19 @@ def test_resume_after_invalid_batch(tmp_path, monkeypatch, changed):
     git.summary.assert_not_called()
 
     # 相同提交也可能因目标分支更新而改变差异；旧行证据不能用于新补丁。
-    if changed:
-        git.files.return_value[0]["patch"] = "@@ -0,0 +1 @@\n+return c / d"
+    git.files.return_value[0]["patch"] = f"@@ -0,0 +1 @@\n+{retry_code}"
     assert api.post("/api/runs/1/retry", auth=("admin", "test")).is_success
     db = connect(url)
     pipeline.process(db, 1, git=git)
-    assert calls[3:] == (["a.py", "b.py"] if changed else ["b.py"])
+    assert calls[3:] == expected_calls
     with db() as s:
         run = s.get(Run, 1)
         assert run.status == "completed", run.error
-        assert run.tokens == 11 * len(calls)
+        assert run.tokens == expected_tokens
         assert not s.query(ReviewBatch).count()
         assert run.summary == "a.py\nb.py"
         issue = s.query(Issue).one()
-        assert issue.snippet == ("return c / d" if changed else "return a / b")
+        assert issue.snippet == retry_code
         assert issue.comment_id == 99
     git.publish.assert_called_once()
     git.summary.assert_called_once()

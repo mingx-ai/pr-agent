@@ -2,7 +2,7 @@
 import os
 from datetime import datetime
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import Text, cast, delete, exists, select, update
 
 from . import reviewer
 from .activity import Activity, report
@@ -83,16 +83,15 @@ def analyze(db, run, git, model, config=None):
     report(db, run.id, "fetching")
     with db() as s:
         rules = s.get(Activity, run.id).rules
-        # 空列表也代表分析已落库。跳过中途过期或失败的任务，保留期间的改目标事件。
-        previous = None
+        history = (Run.pr_id == run.pr_id, Run.id < run.id)
+        # PostgreSQL 的 JSON 不支持直接比较。转文本后同时排除 SQL NULL 和 JSON null，保留空数组。
+        previous = s.execute(select(Run.id, Run.head, Run.status).where(
+            *history, cast(Run.publish_ids, Text) != "null").order_by(Run.id.desc()).limit(1)).first()
         force_full = run.force_full
-        prior_runs = select(Run.id, Run.head, Run.status, Run.force_full, Run.publish_ids).where(
-            Run.pr_id == run.pr_id, Run.id < run.id).order_by(Run.id.desc())
-        for candidate in s.execute(prior_runs.execution_options(yield_per=8)):
-            if candidate.publish_ids is not None:
-                previous = candidate
-                break
-            force_full |= candidate.force_full
+        if previous and not force_full:
+            # 基线之后未落库的任务仍可能改变过目标分支。
+            force_full = s.scalar(select(exists().where(
+                *history, Run.id > previous.id, Run.force_full.is_(True))))
         # 规则变化时重新覆盖整个 PR。旧版任务没有快照，按仅使用内置规范处理。
         prior = s.get(Activity, previous.id) if previous else None
         changed = rules != (prior.rules if prior else [])

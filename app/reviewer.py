@@ -281,9 +281,10 @@ def _anchor(added, line, snippet):
     text = snippet.strip()
     if added.get(line) == text:
         return line
-    if text not in added.values():
-        prefix = re.match(r"^\+(?:\[([0-9]+)\])?[ \t]+", text)
-        if not prefix:
+    prefix = re.match(r"^\+(?:\[([0-9]+)\])?[ \t]+", text)
+    if prefix and text[prefix.end():] in added.values():
+        # 带前缀和去前缀的原文都存在时，不能把评论挪到另一行。
+        if text in added.values():
             return None
         text = text[prefix.end():]
         if prefix[1]:
@@ -337,8 +338,9 @@ def _validate(reply, lines, proofs, scope=None):
             continue
         added = lines[issue["path"]]
         # 唯一性按同文件所有可评论行判定，最终坐标仍须属于模型看到的批次。
-        line = _anchor((scope or lines)[issue["path"]], issue["line"], issue["snippet"])
-        if line not in added:
+        candidates = added if scope is None else scope.get(issue["path"], {})
+        line = _anchor(candidates, issue["line"], issue["snippet"])
+        if line not in added or candidates[line] != added[line]:
             warnings.append(f"问题 #{pos}：snippet 无法唯一对应本文件的可评论新增行")
             continue
         corrected += line != issue["line"]
@@ -478,7 +480,13 @@ def _parts(path, patch, reportable, old):
         yield from split_block(rows, int(header[3]), header[0] + "\n")
     # 旧坐标不一定出现在本轮 PR 补丁中，独立使用两次提交之间的局部证据。
     if old:
-        yield encode("", {}, old), {}, old
+        history = encode("", {}, old)
+        if len(history) + 2 <= MAX_CHARS:
+            yield history, {}, old
+        else:
+            # 按问题保留完整证据，交给外层按预算组批，避免单条超限拖累其他复核。
+            for prior in old:
+                yield encode("", {}, [prior]), {}, [prior]
 
 
 def review(files: list[dict], previous: list[dict], delta: list[dict] | None, *,

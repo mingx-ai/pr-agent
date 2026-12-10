@@ -90,3 +90,29 @@ def test_newer_webhook_during_remote_read_wins(history):
     with db() as s:
         assert s.get(Pull, 1).head == "d"
         assert s.get(Run, 3).status == "stale"
+
+
+def test_history_query_only_returns_latest_saved_baseline(history, monkeypatch):
+    from sqlalchemy import JSON, event, null
+
+    db, git = history
+    with db.begin() as s:
+        s.get(Run, 1).force_full = True  # 基线本身的改目标事件已处理。
+        s.add_all(Run(id=i, pr_id=1, head="skipped", status="stale",
+                      publish_ids=JSON.NULL if i % 2 else null()) for i in range(4, 100))
+        s.add(Run(id=100, pr_id=1, head="c"))
+    queries = []
+
+    @event.listens_for(db.kw["bind"], "before_cursor_execute")
+    def record(conn, cursor, statement, parameters, context, executemany):
+        if "ORDER BY review_runs.id DESC" in statement:
+            queries.append(statement)
+
+    review = Mock(return_value=dict(issues=[], checks=[], summary="ok", tokens=0, partial=False))
+    monkeypatch.setattr(reviewer, "review", review)
+    pipeline.process(db, 100, git)
+    git.compare.assert_called_once_with("a", "c")
+    assert review.call_args.args[2] == git.compare.return_value
+    assert len(queries) == 1
+    assert "LIMIT" in queries[0]
+    assert "publish_ids" not in queries[0].split("FROM")[0]
