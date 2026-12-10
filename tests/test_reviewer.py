@@ -287,3 +287,20 @@ def test_invalid_storage_text_is_not_checkpointed():
     assert issues == [ISSUE] and checks[0]["verdict"] == "unknown" and len(warnings) == 2
     with pytest.raises(reviewer.ReplyError, match="summary"):
         reviewer._validate(dict(reply, summary="x\0"), {}, {})
+
+
+def test_logic_review_precedes_team_rules_on_retry(monkeypatch):
+    # 以最终发送的消息为准，防止重试提示或团队规范覆盖核心审查要求。
+    messages = []
+    def capture(sent, *args):
+        messages.extend(sent)
+        return {"choices": [{"message": {"content": "{}"}}]}
+    monkeypatch.setattr(reviewer, "_completion", capture)
+    rules = [{"id": 7, "title": "示例规范", "content": "检查团队约定"}]
+    reviewer._ask("代码数据", rules, retry_reason=reviewer.TRUNCATED)
+    system, user = messages
+    prompt = system["content"]
+    assert user == {"role": "user", "content": "代码数据"} and "代码数据" not in prompt
+    assert prompt.index("业务逻辑") < prompt.index("P3 低危") < prompt.index("示例规范")
+    assert all(word in prompt for word in ("P0", "P1", "P2", "并发", "幂等", "异常", "边界", "测试",
+                                           "注释率", "合并", "reportable", "previous", "team-", reviewer.TRUNCATED))

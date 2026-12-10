@@ -3,6 +3,7 @@ import os
 import re
 import time
 from pathlib import Path
+from string import punctuation
 from textwrap import indent
 
 import httpx
@@ -15,15 +16,25 @@ API = "https://api.github.com"
 # 摘要在同一 PR 的不同提交间复用，因此标记不含 SHA。
 SUMMARY = "<!-- mr-agent:summary -->"
 
+# 与 Portal 的风险图例及类型名称一致。保留文字，避免仅靠颜色辨别等级。
+LEVELS = {"critical": "🔴 严重", "high": "🟠 高危", "medium": "🟡 中危", "low": "🔵 低危"}
+CATEGORIES = {"security": "安全", "bug": "缺陷", "performance": "性能", "quality": "代码质量"}
+
+
+def _plain(text: str) -> str:
+    # 只让固定模板产生标题和链接语法，防止模型注入图片、通知或伪造小节。
+    line = " ".join(text.split()).replace("@", "＠")
+    return re.sub(f"[{re.escape(punctuation)}]", lambda match: "\\" + match[0], line)
+
 
 def _body(marker: str, issue: dict) -> str:
-    # 模型可能复述 PR 里嵌入的 Markdown。缩进代码块使链接、图片、
-    # 反引号和 HTML 都按原文显示，且不能通过伪造闭合围栏逃出。
-    text = (f"[{issue['severity']} · {issue['type']}] {issue['title']}\n\n"
-            f"{issue['description']}\n\n建议：{issue['suggestion']}")
-    # 统一换行符后逐行缩进，防止单独的 CR 产生未缩进的行。
-    text = "\n".join(text.splitlines()).replace("@", "＠").replace("<!--", "＜!--")
-    return marker + "\n\n" + indent(text, "    ")
+    level, category = LEVELS[issue["severity"]], CATEGORIES[issue["type"]]
+    # 首行供发布重试去重。代码采用缩进块，片段中的反引号不能提前闭合它。
+    code = indent("\n".join(issue["snippet"].splitlines()), "    ")
+    return (f"{marker}\n\n### {level} · {category}｜{_plain(issue['title'])}\n\n"
+            f"**问题描述**\n\n{_plain(issue['description'])}\n\n"
+            f"**修复建议**\n\n{_plain(issue['suggestion'])}\n\n"
+            f"**问题代码**\n\n{code}")
 
 
 def _sign(config: dict | None) -> str:

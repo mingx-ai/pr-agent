@@ -4,6 +4,8 @@ import json
 import httpx
 import jwt
 import pytest
+
+from app.github import _body
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
@@ -13,7 +15,7 @@ HEAD, OLD = "a" * 40, "b" * 40
 BOT = {"login": "audit[bot]"}
 PR = {"head": {"sha": HEAD}, "state": "open", "changed_files": 2}
 # 特意在描述里混入通知、围栏、外链和隐藏标记，模拟不可信模型输出。
-ISSUE = dict(id=9, path="a.py", line=7, severity="high", type="bug", title="除零",
+ISSUE = dict(id=9, path="a.py", line=7, severity="high", type="bug", title="除零", snippet="return a / b",
              description="@admin\n```\n[点我](https://bad)\n<!-- fake -->", suggestion="检查分母")
 
 
@@ -179,3 +181,27 @@ def test_draft_conversion_prevents_publish(github):
     with pytest.raises(RuntimeError):
         api.publish(HEAD, [ISSUE])
     assert all(r.method == "GET" for r in calls)
+
+
+@pytest.mark.parametrize("severity,level,kind,category", [
+    ("critical", "🔴 严重", "security", "安全"),
+    ("high", "🟠 高危", "bug", "缺陷"),
+    ("medium", "🟡 中危", "performance", "性能"),
+    ("low", "🔵 低危", "quality", "代码质量"),
+])
+def test_comment_format(severity, level, kind, category):
+    marker = "<!-- mr-agent:head:9 -->"
+    body = _body(marker, dict(ISSUE, severity=severity, type=kind, description="分母为零时抛出异常"))
+    assert body == (f"{marker}\n\n### {level} · {category}｜除零\n\n"
+                    "**问题描述**\n\n分母为零时抛出异常\n\n"
+                    "**修复建议**\n\n检查分母\n\n"
+                    "**问题代码**\n\n    return a / b")
+
+
+def test_comment_keeps_untrusted_text_in_its_section():
+    # 换行、自动链接和伪造标题不能突破固定模板，反引号代码也不能闭合代码块。
+    body = _body("marker", dict(ISSUE, title="风险\r## 假标题", suggestion="![图](https://bad)",
+                                snippet="```\r# forged"))
+    assert body.startswith("marker\n\n### 🟠 高危 · 缺陷｜风险")
+    assert all(x not in body for x in ("@admin", "<!-- fake", "\n## 假标题", "![图]", "https://", "\n```"))
+    assert body.endswith("    ```\n    # forged")
