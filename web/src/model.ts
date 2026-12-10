@@ -32,7 +32,7 @@ export type Run = {
 export type Issue = {
   id:number; pr_id:number; path:string; line:number; title:string; description:string
   suggestion:string; severity:Severity; type:keyof typeof types; status:Status
-  verification:string; thread_resolved:boolean; comment_id?:number|null; comment_url:string; created_at:string; updated_at:string
+  verification:string; thread_resolved:boolean; comment_count?:number; comment_id?:number|null; comment_url:string; created_at:string; updated_at:string
 }
 // 以同一个快照渲染列表、图表和详情，避免局部刷新后数据不一致。
 export type Dashboard = {

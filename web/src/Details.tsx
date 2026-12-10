@@ -1,15 +1,11 @@
 import {IssueCode} from './IssueCode'
 import './issueDetail.css'
 import {apiFetch} from './session.ts'
-import {useState, type ReactNode} from 'react'
+import {useEffect, useState, type ReactNode} from 'react'
 import {Alert, Button, Drawer, Empty, Input, Select, Tabs, Timeline} from 'antd'
 import {ArrowSquareOut, ChatCircleText, ClockCounterClockwise, GitCommit, LockSimple} from '@phosphor-icons/react'
 import {commentText, issueCounts, issueThread, levels, stages, statuses, types, type Dashboard, type Issue, type PR, type Status} from './model'
-
-// 服务器统一返回北京时间。列表省略年份，详情保留年份方便追溯。
-export const stamp=(iso:string)=>iso.slice(0,16).replace('T',' ')
-// 提交值保留英文枚举，中文仅用于展示。
-export const options=(dict:Record<string,string>)=>Object.entries(dict).map(([value,label])=>({value,label}))
+import {options, stamp} from './format'
 
 // 仅允许进入 github.com 的 HTTPS 链接；仓库提交中的文本不解析为 HTML。
 export function External({url,children}:{url:string;children:ReactNode}) {
@@ -90,10 +86,10 @@ export function PullDetail({data,pr,close,open,reload}:Shared & {pr:PR;open:(id:
   const findings=issues.map(i=><article key={i.id}>
     <div className="row"><span className={'pill '+i.severity}>{levels[i.severity]}</span>
       <button className="text-button" onClick={()=>open(i.id)}>{i.title}</button></div>
-    <p className="muted">{data.readonly?'登录后查看位置':i.path+':'+i.line}</p>
+    {i.path&&<p className="muted">{i.path}:{i.line}</p>}
     <div className="row"><span className={'pill decision-state '+i.status}>{statuses[i.status]}</span>
-      {i.thread_resolved?'对话已解决':'对话未解决'} · {data.comments.filter(c=>c.issue_id===i.id).length} 条评论
-      <button className="link" onClick={()=>open(i.id)}>处理详情</button></div>
+      {i.thread_resolved?'对话已解决':'对话未解决'} · {i.comment_count??0} 条评论
+      <button className="link" onClick={()=>open(i.id)}>{data.readonly?'查看详情':'处理详情'}</button></div>
   </article>)
   return <Drawer open onClose={close} title={pr.repo+' #'+pr.number} width={620}>
     <h2>{pr.title}</h2>
@@ -113,14 +109,37 @@ export function PullDetail({data,pr,close,open,reload}:Shared & {pr:PR;open:(id:
  * 在提交成功之前，顶部展示原状态，下拉框展示拟提交状态。
  * 标为误报或已接受风险的问题允许重新开启，历史记录继续保留。
  */
-export function IssueDetail({data,issue:i,close,reload}:Shared & {issue:Issue}) {
+type Detail=Pick<Dashboard,'comments'|'history'> & {issue:Issue}
+
+export function IssueDetail({data,issue,close,reload}:Shared & {issue:Issue}) {
+  const [detail,setDetail]=useState<Detail>()
+  const [failure,setFailure]=useState(0)
+  const [retry,setRetry]=useState(0)
+  useEffect(()=>{
+    const controller=new AbortController()
+    async function read(){
+      setFailure(0)
+      try {
+        const res=await apiFetch('/api/issues/'+issue.id,{signal:controller.signal})
+        if(!res.ok) {
+          if(!controller.signal.aborted){setDetail(undefined);setFailure(res.status)}
+          return
+        }
+        const result=await res.json()
+        if(!controller.signal.aborted) setDetail(result)
+      } catch {if(!controller.signal.aborted){setDetail(undefined);setFailure(503)}}
+    }
+    void read()
+    return ()=>controller.abort()
+  },[issue.id,issue.updated_at,data.readonly,retry])
+  const i=detail?.issue??issue
   const [status,setStatus]=useState<Status>(i.status)
   const [reason,setReason]=useState('')
   const [busy,setBusy]=useState(false)
   const [error,setError]=useState('')
   // 评论按对话顺序阅读，处理历史优先显示最近一次判定。
-  const {root,replies}=issueThread(data.comments,i)
-  const history=data.history.filter(h=>h.issue_id===i.id).sort((a,b)=>b.created_at.localeCompare(a.created_at))
+  const {root,replies}=issueThread(detail?.comments??[],i)
+  const history=[...(detail?.history??[])].sort((a,b)=>b.created_at.localeCompare(a.created_at))
   // 保存后重新拉取问题、时间线和概览，禁止重复提交同一次变更。
   async function save() {
     setBusy(true)
@@ -136,8 +155,11 @@ export function IssueDetail({data,issue:i,close,reload}:Shared & {issue:Issue}) 
   return <Drawer open onClose={close} title={'问题详情 #'+i.id} width="min(840px, 100vw)" rootClassName="issue-drawer"
     extra={<div className="row"><span className={'pill decision-state '+i.status}>{statuses[i.status]}</span>
       <External url={i.comment_url}>GitHub 评论</External></div>}>
+    {failure===401?<div className="private-note"><LockSimple size={17}/>该仓库未确认公开，请登录管理后查看问题详情。</div>
+     :failure?<Alert type="warning" message="暂时无法读取问题详情" action={<Button onClick={()=>setRetry(retry+1)}>重试</Button>}/>
+     :!detail?<p role="status">正在加载问题详情…</p>:<>
     <div className="review-thread">
-      {!data.readonly&&<IssueCode key={i.id} issue={i}/>}
+      <IssueCode key={i.id} issue={i}/>
       <div className="review-entry">
         <div className="byline">
           <img src="/mark.svg" alt=""/>
@@ -147,18 +169,16 @@ export function IssueDetail({data,issue:i,close,reload}:Shared & {issue:Issue}) 
         </div>
         <h2 className="review-title"><span className={'pill '+i.severity}>{levels[i.severity]}</span>
           <span>{types[i.type]}</span><span className="title-divider"/> {i.title}</h2>
-        {data.readonly?<div className="private-note"><LockSimple size={17}/>登录管理后可查看代码、审查详情和讨论内容。</div>:<>
           <h3>问题描述</h3><ReviewText text={i.description}/>
           {i.suggestion&&<><h3>修复建议</h3><ReviewText text={i.suggestion}/></>}
           {i.verification&&<><h3>复核依据</h3><ReviewText text={i.verification}/></>}
-        </>}
       </div>
       <div className="discussion-bar">
         <ChatCircleText size={17}/>GitHub 对话
-        {!data.readonly&&<span>{replies.length} 条回复</span>}
-        <span className="spacer"/>{!data.readonly&&!i.comment_id?'未发布行评':i.thread_resolved?'已解决':'未解决'}
+        <span>{replies.length} 条回复</span>
+        <span className="spacer"/>{!i.comment_id?'未发布行评':i.thread_resolved?'已解决':'未解决'}
       </div>
-      {!data.readonly&&replies.map(c=><div className="review-entry reply" key={c.id}>
+      {replies.map(c=><div className="review-entry reply" key={c.id}>
         <div className="byline">
           <span className="reply-avatar" aria-hidden>{c.author.slice(0,1).toUpperCase()}</span>
           <b>{c.author}</b><time>{stamp(c.created_at)}</time>
@@ -181,6 +201,7 @@ export function IssueDetail({data,issue:i,close,reload}:Shared & {issue:Issue}) 
       <Timeline items={history.map(h=>({children:<><b>{statuses[h.status]}</b> · {stamp(h.created_at)}
         {h.reason&&<p>{h.reason}</p>}</>}))}/>
     </details>
+    </>}
   </Drawer>
 }
 

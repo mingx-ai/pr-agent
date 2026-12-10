@@ -59,3 +59,32 @@ def test_admin_writes(public):
     assert public.post(path, auth=AUTH, headers={"Sec-Fetch-Site":"cross-site"}, json={"status":"fixed"}).status_code == 403
     assert public.post(path, auth=AUTH, json={"status":"fixed"}).is_success
     assert public.get("/api/dashboard").json()["issues"][0]["status"] == "fixed"
+
+
+def test_compact_dashboard_defers_discussion_and_body(public):
+    for auth in (None, AUTH):
+        data = public.get("/api/dashboard?compact=true", auth=auth).json()
+        assert not data["comments"] and not data["history"]
+        assert data["issues"][0]["comment_count"] == 1
+        assert "private-description" not in str(data) and "private-comment" not in str(data)
+        assert "private-reason" not in str(data)
+
+
+def test_issue_reader_checks_repo_and_keeps_writes_private(public, monkeypatch):
+    checked = []
+    monkeypatch.setattr(main, "require_public", lambda db, pr_id: checked.append(pr_id))
+    detail = public.get("/api/issues/1")
+    assert detail.headers["cache-control"] == "no-store"
+    assert detail.json()["issue"]["description"] == "private-description"
+    assert detail.json()["comments"][0]["body"] == "private-comment"
+    assert detail.json()["history"][0]["reason"] == "private-reason"
+    assert public.get("/api/pulls/1/issue-locations").json() == {"1": {"path":"private-path", "line":None}}
+    assert checked == [1, 1]
+    assert public.post("/api/issues/1/status", json={"status":"fixed"}).status_code == 401
+
+
+def test_private_issue_details_require_admin(public):
+    for path in ("/api/issues/1", "/api/issues/1/code", "/api/pulls/1/issue-locations"):
+        denied = public.get(path)
+        assert denied.status_code == 401 and "private-" not in denied.text
+        assert public.get(path, auth=AUTH).is_success

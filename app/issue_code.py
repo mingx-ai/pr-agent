@@ -42,7 +42,44 @@ def context(comment, snippet):
         return dict(path=path, line=line, snippet=snippet, rows=rows[max(0, target-4):])
 
 
-def issue_code(db, issue_id, demo):
+def _repository(db, pr_id, *, public):
+    with db() as s:
+        pr = s.get(Pull, pr_id)
+        policy = lookup(s, pr.repo) if pr else None
+        if not policy or not pr.installation or not permits(policy, pr.installation):
+            raise HTTPException(401)
+        if public and not policy.github_id:
+            raise HTTPException(401)
+
+    config = stored(db)
+    if not allowed(config, pr.repo):
+        raise HTTPException(401)
+    git = GitHub(pr.installation, pr.repo, pr.number, config=config)
+    if public:
+        # 安装令牌本身也能读取私有仓库。必须核对实时可见性和不可复用的仓库 ID。
+        repo = git._request("GET", "").json()
+        if (not isinstance(repo, dict) or repo.get("private") is not False or repo.get("visibility") != "public"
+                or type(repo.get("id")) is not int or repo["id"] != policy.github_id
+                or not isinstance(repo.get("full_name"), str) or repo["full_name"].lower() != pr.repo.lower()):
+            raise HTTPException(401)
+    return pr, git
+
+
+def require_public(db, pr_id):
+    try:
+        return _repository(db, pr_id, public=True)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (401, 403, 404):
+            raise HTTPException(401) from None
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            raise
+    except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError):
+        pass
+    raise HTTPException(503, "暂时无法确认仓库公开状态") from None
+
+
+def issue_code(db, issue_id, demo, readonly=False):
     with db() as s:
         issue = s.get(Issue, issue_id)
         if not issue:
@@ -52,19 +89,15 @@ def issue_code(db, issue_id, demo):
             from .demo import code_rows
             local["rows"] = code_rows(issue.path, issue.line)
             return local
-        if not local["snippet"].strip() or not issue.path or SKIP.search(issue.path):
-            return local
-        pr = s.get(Pull, issue.pr_id)
-        policy = lookup(s, pr.repo)
-        if not pr.installation or not policy or not permits(policy, pr.installation):
-            return local
 
-    # 先释放数据库连接。历史行评可能已删除、失去授权或暂时不可用，原始证据仍可阅读。
+    # 访客校验须先于任何原文回退。验证后复用该客户端，避免再次申请安装令牌。
+    if readonly:
+        pr, git = require_public(db, issue.pr_id)
+    if not local["snippet"].strip() or not issue.path or SKIP.search(issue.path):
+        return local
     try:
-        config = stored(db)
-        if not allowed(config, pr.repo):
-            return local
-        git = GitHub(pr.installation, pr.repo, pr.number, config=config)
+        if not readonly:
+            pr, git = _repository(db, issue.pr_id, public=False)
         if not issue.comment_id:
             # 未发布的记录没有行评差异。只展示提交中同路径、同行号且原文一致的源码。
             line = issue.line

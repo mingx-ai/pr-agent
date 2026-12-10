@@ -1,17 +1,25 @@
 import {apiFetch,logout,setAuthenticated,watchSession} from './session.ts'
-import {useEffect, useRef, useState} from 'react'
+import {lazy, Suspense, useEffect, useRef, useState} from 'react'
 import {createRoot} from 'react-dom/client'
-import {Alert, Button, ConfigProvider, Input, Select, Skeleton, Table} from 'antd'
+import {Alert, Button, ConfigProvider, Select, Skeleton, Spin} from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import {ArrowRight, ArrowsClockwise, ListChecks, BookBookmark, CircleDashed, GearSix, GithubLogo, GitPullRequest, MagnifyingGlass, SquaresFour, WebhooksLogo} from '@phosphor-icons/react'
-import {IssueDetail, PullDetail, options, stamp} from './Details'
+import {options, stamp} from './format'
+import type {RefTable} from 'antd/es/table/interface'
 import {Overview, type Filter} from './Overview'
 import {issueCounts,latestRuns,levels,matches,stages,states,statuses,types,unresolved,type Dashboard,type PR} from './model'
 import './style.css'
 import {AgentStatus} from './AgentStatus'
-import {Rules} from './Rules'
-import {Settings} from './Settings'
-import {Repositories} from './Repositories'
+
+// 首屏只用概览。表格、编辑表单与详情抽屉在首次打开对应页面时再下载。
+const Rules=lazy(()=>import('./Rules').then(m=>({default:m.Rules})))
+const Settings=lazy(()=>import('./Settings').then(m=>({default:m.Settings})))
+const Repositories=lazy(()=>import('./Repositories').then(m=>({default:m.Repositories})))
+const IssueDetail=lazy(()=>import('./Details').then(m=>({default:m.IssueDetail})))
+const PullDetail=lazy(()=>import('./Details').then(m=>({default:m.PullDetail})))
+const Input=lazy(()=>import('antd/es/input'))
+// React.lazy 会抹去行类型泛型，保留 antd 的列和数据源类型检查。
+const Table=lazy(()=>import('antd/es/table')) as RefTable
 
 // 页面标题与导航来自同一份定义，移动端沿用相同顺序。
 const pages = {
@@ -46,7 +54,29 @@ function Console({data,reload,busy,signedIn}:{data:Dashboard;reload:(background?
   const [issueId,setIssue]=useState<number>()
   const prs=new Map(data.prs.map(p=>[p.id,p]))
   const pr=prs.get(prId!)
-  const issue=data.issues.find(i=>i.id===issueId)
+  // 访客仅在浏览问题列表和 PR 抽屉时读取位置。首页不等待 GitHub 可见性校验。
+  const [locations,setLocations]=useState<Record<number,{path:string;line:number}>>({})
+  const listing=page==='issues'
+  useEffect(()=>{
+    setLocations({})
+    if(!data.readonly||(!listing&&!pr)) return
+    const controller=new AbortController()
+    const sources=new Map<string,number>()
+    for(const p of data.prs) {
+      if(listing&&(!repo||p.repo===repo)&&!sources.has(p.repo)) sources.set(p.repo,p.id)
+    }
+    if(pr) sources.set(pr.repo,pr.id)
+    for(const id of sources.values()){
+      void apiFetch('/api/pulls/'+id+'/issue-locations',{signal:controller.signal}).then(async res=>{
+        if(!res.ok) return
+        const rows=await res.json()
+        if(!controller.signal.aborted) setLocations(prev=>({...prev,...rows}))
+      }).catch(()=>{/* 未确认公开时不展示路径，仍可打开详情重试。 */})
+    }
+    return ()=>controller.abort()
+  },[data.prs,data.readonly,listing,repo,pr])
+  const indexed=data.readonly?data.issues.map(i=>locations[i.id]?{...i,...locations[i.id]}:i):data.issues
+  const issue=indexed.find(i=>i.id===issueId)
   // 所有轮次均保留在详情，表格只取每个 PR 最近创建的一轮。
   const latest=latestRuns(data.runs)
   // 空仓库名来自与仓库无关的投递，保留日志但不加入选择器。
@@ -65,7 +95,7 @@ function Console({data,reload,busy,signedIn}:{data:Dashboard;reload:(background?
   const scoped=(p:{repo:string})=>!repo||p.repo.toLowerCase()===repo.toLowerCase()
   const selected=data.prs.filter(scoped).sort((a,b)=>b.updated_at.localeCompare(a.updated_at))
   const ids=new Set(selected.map(p=>p.id))
-  const scopedIssues=data.issues.filter(i=>ids.has(i.pr_id))
+  const scopedIssues=indexed.filter(i=>ids.has(i.pr_id))
   const scopedRuns=data.runs.filter(r=>ids.has(r.pr_id))
   // 单次遍历生成角标数字，避免每次表格绘制都从全部问题中逐条查找。
   // 聚合范围独立于问题列表筛选条件，与 PR 详情的完整问题清单保持一致。
@@ -148,7 +178,8 @@ function Console({data,reload,busy,signedIn}:{data:Dashboard;reload:(background?
             })}
           </div>
         </section>
-      </div>:page==='rules'?<Rules readOnly={data.readonly}/>:page==='settings'?<Settings demo={data.demo} authenticated={data.authenticated} signedIn={signedIn}/>:page==='repos'?
+      </div>:<Suspense fallback={<Skeleton active/>}>
+      {page==='rules'?<Rules readOnly={data.readonly}/>:page==='settings'?<Settings demo={data.demo} authenticated={data.authenticated} signedIn={signedIn}/>:page==='repos'?
         <Repositories demo={data.demo} readOnly={data.readonly} open={(name,toIssues)=>{
           // 仓库统计可能晚于看板快照，进入明细时同步刷新 PR 和问题。
           setRepo(name);go(toIssues?'issues':'prs');void reload()
@@ -192,7 +223,7 @@ function Console({data,reload,busy,signedIn}:{data:Dashboard;reload:(background?
         {/* 标题定位问题，来源列则定位对应 PR，避免整行点击劫持不同入口。 */}
         {page==='issues'&&<Table rowKey="id" scroll={{x:830}} pagination={pagination} dataSource={issues} columns={[
           {title:'等级',width:92,render:(_,i)=><span className={'pill '+i.severity}>{levels[i.severity]}</span>},
-          {title:'问题与位置',render:(_,i)=><div><button className="text-button" onClick={()=>setIssue(i.id)}>{i.title}</button><small>{data.readonly?'登录后查看位置':i.path+':'+i.line}</small></div>},
+          {title:'问题与位置',render:(_,i)=><div><button className="text-button" onClick={()=>setIssue(i.id)}>{i.title}</button><small>{i.path?i.path+':'+i.line:''}</small></div>},
           {title:'来源 PR',width:'22%',render:(_,i)=><button className="link" onClick={()=>setPR(i.pr_id)}>{prs.get(i.pr_id)?.repo} #{prs.get(i.pr_id)?.number}</button>},
           {title:'类型',width:98,render:(_,i)=>types[i.type]},
           {title:'对话',width:88,render:(_,i)=>i.thread_resolved?'已解决':'未解决'},
@@ -204,16 +235,19 @@ function Console({data,reload,busy,signedIn}:{data:Dashboard;reload:(background?
           {title:'事件',dataIndex:'event'},{title:'操作',dataIndex:'action'},{title:'结果',dataIndex:'status'},{title:'投递 ID',dataIndex:'id',ellipsis:true}
         ]}/>}
       </section>}
+      </Suspense>}
     </main>
     {/* 从 PR 进入问题时保留下层抽屉，关闭后返回之前的审查上下文。 */}
-    {pr&&<PullDetail data={data} pr={pr} reload={reload} close={()=>setPR(undefined)} open={setIssue}/>}
-    {issue&&<IssueDetail data={data} issue={issue} reload={reload} close={()=>setIssue(undefined)}/>}
+    <Suspense fallback={<Spin fullscreen delay={180} tip="正在加载详情…"/>}>
+      {pr&&<PullDetail data={{...data,issues:indexed}} pr={pr} reload={reload} close={()=>setPR(undefined)} open={setIssue}/>}
+      {issue&&<IssueDetail key={issue.id} data={data} issue={issue} reload={reload} close={()=>setIssue(undefined)}/>}
+    </Suspense>
   </>
 }
 
 /**
  * 首次加载显示骨架，后续刷新保留上一次成功的数据和已打开的抽屉。
- * 访客首次打开只做只读查询，管理员登录后再刷新完整快照。
+ * 首屏仅获取紧凑快照，问题正文、评论和处理历史在抽屉打开后加载。
  * 刷新失败后的横幅允许原位重试，避免丢失筛选和未提交的原因。
  */
 function App(){
@@ -227,7 +261,7 @@ function App(){
     setBusy(true)
     try {
       // 自动轮询引起的刷新不代表管理员正在使用页面。
-      const res=await apiFetch('/api/dashboard',background?{headers:{'X-Portal-Background':'1'}}:{})
+      const res=await apiFetch('/api/dashboard?compact=true',background?{headers:{'X-Portal-Background':'1'}}:{})
       if(!res.ok) throw new Error()
       // 错误页或过期代理返回的 HTML 会在这里被捕获，避免替换有效快照。
       const snapshot=await res.json()
