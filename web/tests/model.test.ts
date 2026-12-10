@@ -74,3 +74,14 @@ test('移除行评开头的去重标记，不改写正文', async () => {
   assert.equal(commentText('示例\n'+marker),'示例\n'+marker)
   assert.equal(commentText('<!-- 真实评论 -->'),'<!-- 真实评论 -->')
 })
+
+test('问题正文代替根行评，其他回复按时间保留且不误删同名作者', async () => {
+  const {issueThread}=await import('../src/model.ts')
+  const row={issue_id:7,author:'reviewer',url:'',body:'ok',created_at:'2026-01-02'}
+  const comments=[{...row,id:4},{...row,id:2},{...row,id:3,created_at:'2026-01-01'},{...row,id:1,issue_id:8}]
+  const {root,replies}=issueThread(comments,{id:7,comment_id:2})
+  assert.equal(root?.id,2)
+  assert.deepEqual(replies.map(c=>c.id),[3,4])
+  assert.equal(issueThread(comments,{id:7}).replies.length,3)
+  assert.deepEqual(comments.map(c=>c.id),[4,2,3,1])
+})

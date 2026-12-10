@@ -173,13 +173,7 @@ button.metric:hover {border-color:#a6baff}
 article {padding:16px 0;border-bottom:1px solid var(--line)}
 article .text-button {flex:1}
 summary {cursor:pointer;color:var(--accent);margin-bottom:10px}
-pre,.decision {white-space:pre-wrap;padding:16px;background:#f4f7fb;border-radius:10px;border:0}
-.decision {margin:20px 0}
-.decision h3 {margin-top:0}
-/* 处理状态与提交按钮两端对齐，窄屏可自动换行。 */
-.decision .row {justify-content:space-between;margin:12px 0 0}
-.decision .ant-select {width:140px}
-.issue-title {margin:18px 0 8px}
+pre {white-space:pre-wrap;padding:16px;background:#f4f7fb;border-radius:10px;border:0}
 .ant-timeline {margin-top:19px}
 
 /* 平板将指标重排为两行，每行保留一组完整的业务口径。 */

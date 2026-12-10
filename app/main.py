@@ -14,6 +14,7 @@ from sqlalchemy import select
 from . import sessions
 from .db import Comment, Event, History, Issue, Pull, Run, change, connect, fields, now
 from .hooks import receive
+from .issue_code import issue_code
 from .repositories import register_repositories, synchronize
 from .settings import allowed, register_settings, stored
 from .rules import register_rules
@@ -159,6 +160,10 @@ def create_app(db=None, *, demo=False):
                         today=now()[:10], prs=rows(Pull, "installation", "source_time"),
                         runs=rows(Run, "publish_ids"), issues=rows(Issue, "snippet"),
                         comments=rows(Comment), history=rows(History), events=rows(Event))
+
+    @api.get("/issues/{issue_id}/code")
+    def code(issue_id: int):
+        return issue_code(db, issue_id, demo)
 
     @api.post("/issues/{issue_id}/status")
     def decide(issue_id: int, decision: Decision):

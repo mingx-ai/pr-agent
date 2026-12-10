@@ -1,10 +1,12 @@
 """绑定单个 PR 的 GitHub App 客户端。"""
+import base64
 import os
 import re
 import time
 from pathlib import Path
 from string import punctuation
 from textwrap import indent
+from urllib.parse import quote
 
 import httpx
 import jwt
@@ -103,6 +105,17 @@ class GitHub:
 
     def pr(self) -> dict:
         return self._request("GET", self.pull).json()
+
+    def review_comment(self, comment_id: int) -> dict:
+        return self._request("GET", f"/pulls/comments/{comment_id}").json()
+
+    def source(self, path: str, head: str) -> str | None:
+        data = self._request("GET", "/contents/" + quote(path), params={"ref": head}).json()
+        # 大文件、目录和非 UTF-8 源码不跟随外部下载链接。
+        if (isinstance(data, dict) and data.get("type") == "file" and data.get("path") == path
+                and data.get("encoding") == "base64" and isinstance(data.get("content"), str)):
+            return base64.b64decode(data["content"]).decode("utf-8")
+        return None
 
     def files(self) -> list[dict]:
         # PR 文件接口最多返回 3000 条，分页也无法获取剩余项。
