@@ -1,10 +1,11 @@
 import {IssueCode} from './IssueCode'
 import './issueDetail.css'
 import {apiFetch} from './session.ts'
-import {useEffect, useState, type ReactNode} from 'react'
+import {useEffect, useRef, useState, type ReactNode} from 'react'
 import {Alert, Button, Drawer, Empty, Input, Select, Tabs, Timeline} from 'antd'
 import {ArrowSquareOut, ChatCircleText, ClockCounterClockwise, GitCommit, LockSimple} from '@phosphor-icons/react'
-import {commentText, issueCounts, issueThread, levels, stages, statuses, types, type Dashboard, type Issue, type PR, type Status} from './model'
+import {canRetry, commentText, decision, issueCounts, issueThread, levels, stages, statuses, types, type Dashboard, type Decision, type Detail, type PullSnapshot} from './model'
+import {useIssueLocations} from './useIssueLocations'
 import {options, stamp} from './format'
 
 // 仅允许进入 github.com 的 HTTPS 链接；仓库提交中的文本不解析为 HTML。
@@ -20,7 +21,7 @@ async function post(path:string, body?:object) {
   if(!res.ok) {
     // FastAPI 的校验错误可能是数组，禁止把非文本对象直接交给 React。
     const detail=(await res.json().catch(()=>null))?.detail
-    throw new Error(typeof detail==='string'?detail:'操作失败，请刷新后重试')
+    throw Object.assign(new Error(typeof detail==='string'?detail:'操作失败，请刷新后重试'),{status:res.status})
   }
 }
 
@@ -47,19 +48,37 @@ function RuleSnapshot({id}:{id:number}) {
   </details>
 }
 
-type Shared={data:Dashboard;reload:()=>Promise<void>;close:()=>void}
+type Shared={id:number;data:Dashboard;reload:()=>Promise<boolean>;close:()=>void}
 /**
  * 聚合同一个 PR 的历史审查与长期跟踪的问题。
  * 一个问题可以跨多次推送继续复核，不能按最新提交过滤。
  * 每条审查保留当时的文件清单与摘要，便于追溯增量范围。
  */
-export function PullDetail({data,pr,close,open,reload}:Shared & {pr:PR;open:(id:number)=>void}) {
+export function PullDetail({data,id,close,open,reload}:Shared & {open:(id:number)=>void}) {
   const [busy,setBusy]=useState<number>()
   const [error,setError]=useState('')
-  const issues=data.issues.filter(i=>i.pr_id===pr.id)
-  // 详情与列表使用同一份统计函数，问题状态更新后两个位置应同时变化。
+  const [snapshot,setSnapshot]=useState<PullSnapshot>()
+  const [failed,setFailed]=useState(false)
+  const locations=useIssueLocations(data.readonly?snapshot?.issues:undefined)
+  // 打开抽屉是主动操作，之后由概览轮询触发的刷新不能给会话续期。
+  const background=useRef(data).current!==data
+  useEffect(()=>{
+    const controller=new AbortController()
+    const {signal}=controller
+    setFailed(false)
+    void apiFetch('/api/pulls/'+id,{signal,headers:background?{'X-Portal-Background':'1'}:{}}).then(async res=>{
+      if(!res.ok) throw new Error()
+      const result=await res.json()
+      if(!signal.aborted) setSnapshot(result)
+    }).catch(()=>{if(!signal.aborted) setFailed(true)})
+    return ()=>controller.abort()
+  },[id,data])
+  if(failed||!snapshot) return <Drawer open onClose={close} title="拉取请求" width={620}>
+    {failed?<Alert type="warning" message="读取 PR 失败" action={<Button onClick={()=>reload()}>重试</Button>}/>:'正在加载 PR…'}
+  </Drawer>
+  const {issues,runs,pr}=snapshot
+  // 抽屉只使用当前 PR 的完整问题清单，不依赖列表分页结果。
   const counts=issueCounts(issues).get(pr.id)
-  const runs=data.runs.filter(r=>r.pr_id===pr.id).sort((a,b)=>b.created_at.localeCompare(a.created_at))
   // 只允许重试当前提交的失败任务，过期提交仍可查阅。
   async function retry(id:number) {
     // 期间禁用其他行的重试按钮，避免多轮同时入队。
@@ -78,15 +97,17 @@ export function PullDetail({data,pr,close,open,reload}:Shared & {pr:PR;open:(id:
     <p>{r.summary}</p>
     <RuleSnapshot id={r.id}/>
     {r.error&&<p className="error">{r.error}</p>}
-    {r.files.length>0&&<details><summary>涉及 {r.files.length} 个文件</summary><pre>{r.files.join('\n')}</pre></details>}
-    {!data.readonly && !data.demo && pr.state==='open' && r.status==='failed' && r.head===pr.head &&
+    {!!r.incomplete_files?.length&&<details><summary>未完整覆盖 {r.incomplete_files.length} 个文件</summary>
+      <pre>{r.incomplete_files.join('\n')}</pre></details>}
+    {!!r.files?.length&&<details><summary>涉及 {r.files.length} 个文件</summary><pre>{r.files.join('\n')}</pre></details>}
+    {!data.readonly && !data.demo && canRetry(pr,r) &&
       <Button loading={busy===r.id} disabled={busy!==undefined} onClick={()=>retry(r.id)}>重试审查</Button>}
   </article>)
   // 每条审查意见独立展示处理结果；GitHub 对话状态不参与修复判定。
   const findings=issues.map(i=><article key={i.id}>
     <div className="row"><span className={'pill '+i.severity}>{levels[i.severity]}</span>
       <button className="text-button" onClick={()=>open(i.id)}>{i.title}</button></div>
-    {i.path&&<p className="muted">{i.path}:{i.line}</p>}
+    {(i.path||locations[i.id])&&<p className="muted">{i.path??locations[i.id]?.path}:{i.line??locations[i.id]?.line}</p>}
     <div className="row"><span className={'pill decision-state '+i.status}>{statuses[i.status]}</span>
       {i.thread_resolved?'对话已解决':'对话未解决'} · {i.comment_count??0} 条评论
       <button className="link" onClick={()=>open(i.id)}>{data.readonly?'查看详情':'处理详情'}</button></div>
@@ -109,18 +130,18 @@ export function PullDetail({data,pr,close,open,reload}:Shared & {pr:PR;open:(id:
  * 在提交成功之前，顶部展示原状态，下拉框展示拟提交状态。
  * 标为误报或已接受风险的问题允许重新开启，历史记录继续保留。
  */
-type Detail=Pick<Dashboard,'comments'|'history'> & {issue:Issue}
-
-export function IssueDetail({data,issue,close,reload}:Shared & {issue:Issue}) {
+export function IssueDetail({data,id,close,reload}:Shared) {
   const [detail,setDetail]=useState<Detail>()
   const [failure,setFailure]=useState(0)
   const [retry,setRetry]=useState(0)
+  const background=useRef(data).current!==data
   useEffect(()=>{
     const controller=new AbortController()
     async function read(){
       setFailure(0)
       try {
-        const res=await apiFetch('/api/issues/'+issue.id,{signal:controller.signal})
+        const res=await apiFetch('/api/issues/'+id,{signal:controller.signal,
+          headers:background?{'X-Portal-Background':'1'}:{}})
         if(!res.ok) {
           if(!controller.signal.aborted){setDetail(undefined);setFailure(res.status)}
           return
@@ -131,35 +152,42 @@ export function IssueDetail({data,issue,close,reload}:Shared & {issue:Issue}) {
     }
     void read()
     return ()=>controller.abort()
-  },[issue.id,issue.updated_at,data.readonly,retry])
-  const i=detail?.issue??issue
-  const [status,setStatus]=useState<Status>(i.status)
-  const [reason,setReason]=useState('')
+  },[id,data,retry])
+  const [draft,setDraft]=useState<Decision>()
   const [busy,setBusy]=useState(false)
   const [error,setError]=useState('')
+  if(!detail) return <Drawer open onClose={close} title={'问题详情 #'+id} width="min(840px, 100vw)">
+    {failure===401?<div className="private-note"><LockSimple size={17}/>该仓库未确认公开，请登录管理后查看问题详情。</div>
+     :failure?<Alert type="warning" message="暂时无法读取问题详情" action={<Button onClick={()=>setRetry(retry+1)}>重试</Button>}/>
+     :<p role="status">正在加载问题详情…</p>}
+  </Drawer>
+  const i=detail.issue
+  const edit=decision(i,draft)
+  const stale=edit.updated_at!==i.updated_at
   // 评论按对话顺序阅读，处理历史优先显示最近一次判定。
-  const {root,replies}=issueThread(detail?.comments??[],i)
-  const history=[...(detail?.history??[])].sort((a,b)=>b.created_at.localeCompare(a.created_at))
+  const {root,replies}=issueThread(detail.comments,i)
+  const history=[...detail.history].sort((a,b)=>b.created_at.localeCompare(a.created_at))
   // 保存后重新拉取问题、时间线和概览，禁止重复提交同一次变更。
   async function save() {
     setBusy(true)
     setError('')
     try {
       // 原因可选；去除纯空白后由后端生成默认处理说明。
-      await post('issues/'+i.id+'/status',{status,reason:reason.trim()})
-      setReason('')
-      await reload()
-    }catch(e){setError((e as Error).message)}
-    finally{setBusy(false)}
+      await post('issues/'+i.id+'/status',{...edit,reason:edit.reason.trim()})
+      setDraft(undefined)
+    }catch(e){
+      setError((e as Error).message)
+      if((e as {status?:number}).status!==409) {setBusy(false);return}
+    }
+    // 新快照会同时刷新两个抽屉。看板刷新失败时仍需单独确认已提交的决定。
+    if(!await reload()) setRetry(n=>n+1)
+    setBusy(false)
   }
   return <Drawer open onClose={close} title={'问题详情 #'+i.id} width="min(840px, 100vw)" rootClassName="issue-drawer"
     extra={<div className="row"><span className={'pill decision-state '+i.status}>{statuses[i.status]}</span>
       <External url={i.comment_url}>GitHub 评论</External></div>}>
-    {failure===401?<div className="private-note"><LockSimple size={17}/>该仓库未确认公开，请登录管理后查看问题详情。</div>
-     :failure?<Alert type="warning" message="暂时无法读取问题详情" action={<Button onClick={()=>setRetry(retry+1)}>重试</Button>}/>
-     :!detail?<p role="status">正在加载问题详情…</p>:<>
     <div className="review-thread">
-      <IssueCode key={i.id} issue={i}/>
+      <IssueCode key={[i.id,i.comment_id,i.path,i.line].join('/')} issue={i}/>
       <div className="review-entry">
         <div className="byline">
           <img src="/mark.svg" alt=""/>
@@ -190,10 +218,13 @@ export function IssueDetail({data,issue,close,reload}:Shared & {issue:Issue}) {
     {!data.readonly&&<section className="issue-action">
       <h3>处理状态</h3>
       <Input.TextArea aria-label="处理原因" placeholder="填写处理原因（选填）" maxLength={500} autoSize={{minRows:2,maxRows:5}}
-        value={reason} onChange={e=>setReason(e.target.value)}/>
-      <div className="row"><Select aria-label="处理状态" value={status} options={options(statuses)} onChange={setStatus}/>
-        <Button type="primary" disabled={status===i.status} loading={busy} onClick={save}>保存状态</Button></div>
-      {error&&<Alert type="error" message={error}/>}
+        disabled={busy||stale} value={edit.reason} onChange={e=>setDraft(decision(i,draft,{reason:e.target.value}))}/>
+      <div className="row"><Select aria-label="处理状态" disabled={busy||stale} value={edit.status} options={options(statuses)}
+        onChange={status=>setDraft(decision(i,draft,{status}))}/>
+        <Button type="primary" disabled={stale||edit.status===i.status} loading={busy} onClick={save}>保存状态</Button></div>
+      {stale?<Alert type="warning" message="问题已更新，请核对最新状态后重新选择。" action={
+        <Button onClick={()=>{setError('');setDraft(decision(i,undefined,{reason:edit.reason}))}}>重新选择</Button>
+      }/>:error&&<Alert type="error" message={error}/>}
     </section>}
     <details className="issue-history">
       <summary><ClockCounterClockwise size={17}/>处理历史（{history.length}）</summary>
@@ -201,7 +232,6 @@ export function IssueDetail({data,issue,close,reload}:Shared & {issue:Issue}) {
       <Timeline items={history.map(h=>({children:<><b>{statuses[h.status]}</b> · {stamp(h.created_at)}
         {h.reason&&<p>{h.reason}</p>}</>}))}/>
     </details>
-    </>}
   </Drawer>
 }
 

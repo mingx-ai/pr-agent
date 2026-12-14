@@ -18,7 +18,9 @@ export function IssueCode({issue}:{issue:Issue}) {
     const controller=new AbortController()
     async function read(){
       try {
-        const res=await apiFetch('/api/issues/'+issue.id+'/code',{signal:controller.signal})
+        // 详情正文已经记录用户的打开操作，代码也可能因后台复核移动位置而自动重载。
+        const res=await apiFetch('/api/issues/'+issue.id+'/code',{signal:controller.signal,
+          headers:attempt?{}:{'X-Portal-Background':'1'}})
         if(!res.ok) throw new Error()
         const result=await res.json()
         if(!controller.signal.aborted) setCode(result)

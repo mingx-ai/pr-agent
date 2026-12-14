@@ -55,7 +55,7 @@ def test_full_review(model):
     # 完整校验工作流使用的结果形状，避免漏掉计费或覆盖信息。
     model[0]["issues"] = [ISSUE]
     assert reviewer.review([FILE], [], None) == {
-        "issues": [ISSUE], "checks": [], "tokens": 42, "partial": False, "summary": "完成"}
+        "issues": [ISSUE], "checks": [], "tokens": 42, "partial": False, "incomplete_files": [], "summary": "完成"}
 
 
 @pytest.mark.parametrize("change", [
@@ -84,6 +84,29 @@ def test_incremental_intersection(model):
         model[0]["issues"] = [dict(ISSUE, line=line, snippet=snippet)]
         result = reviewer.review([FILE], [], [delta])
         assert result["partial"] and not result["issues"]
+
+
+@pytest.mark.parametrize("patch,full", [
+    ("@@ -8,2 +8 @@\n-guard()\n risky(x)", "@@ -7,0 +8 @@\n+risky(x)"),
+    ("@@ -8,2 +8,2 @@\n-guard()\n risky(x)\n+other()", "@@ -7,0 +8,2 @@\n+risky(x)\n+other()"),
+    ("@@ -7,2 +7,2 @@\n-guard()\n+pass\n risky(x)", "@@ -7,0 +8 @@\n+risky(x)"),
+])
+def test_removed_guard_rechecks_remaining_pr_lines(model, patch, full):
+    # 已修复的问题不在 previous 中。删掉保护后，旧调用仍是 PR 新增行。
+    current = dict(FILE, patch=full)
+    model[0]["issues"] = [ISSUE]
+    result = reviewer.review([current], [], [dict(FILE, patch=patch)])
+    assert result["issues"] == [ISSUE] and not result["partial"]
+    assert "+[8] risky(x)" in model[1][0]
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+def test_pr_with_only_deletions_is_not_a_complete_review(model, incremental):
+    deletion = dict(FILE, patch="@@ -8 +7,0 @@\n-guard()")
+    result = reviewer.review([deletion], [], [deletion] if incremental else None)
+    assert result["partial"] and not model[1]
+    # 撤回 PR 新增的整个文件已恢复基线，无需为它报告覆盖缺口。
+    assert not reviewer.review([], [], [deletion])["partial"]
 
 
 def test_reverted_pr_still_has_fix_evidence(model):
@@ -198,9 +221,11 @@ def test_response_truncated_after_valid_json(model, monkeypatch):
 def test_omitted_check_remains_unknown(model):
     # 模型可能只返回新问题列表，漏掉历史问题。
     # 保留原 ID，让工作流可以记录本次未能复核。
-    checks = reviewer.review([FILE], [OLD], [FILE])["checks"]
+    result = reviewer.review([FILE], [OLD], [FILE])
+    checks = result["checks"]
     assert len(checks) == 1
     assert checks[0]["id"] == 3 and checks[0]["verdict"] == "unknown"
+    assert result["partial"]
 
 
 def test_no_implicit_provider(model, monkeypatch):

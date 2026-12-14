@@ -3,7 +3,8 @@ import json
 
 import pytest
 
-from app import reviewer
+from app import pipeline, reviewer
+from app.db import Issue, Pull, Run, connect
 
 OLD = dict(id=4, path="calc.py", line=8, snippet="divide()", title="除零", description="分母为零")
 FIX = dict(id=4, verdict="fixed", evidence="guard()", reason="新增保护")
@@ -61,6 +62,32 @@ def test_move_relocates_line_without_marking_fixed(sent):
     delta = dict(FILE, patch="@@ -8 +7,0 @@\n-divide()\n@@ -15,0 +15 @@\n+divide()")
     assert reviewer.relocate([delta], OLD) == ("calc.py", 15)
     assert reviewer.review([delta], [OLD], [delta])["checks"][0]["verdict"] == "unknown"
+
+
+def test_reconcile_parses_renamed_file_once_for_all_issues(monkeypatch):
+    db = connect("sqlite://")
+    calls = []
+    parse = reviewer._parse
+
+    def counted(file):
+        calls.append(file["filename"])
+        return parse(file)
+
+    monkeypatch.setattr(reviewer, "_parse", counted)
+    renamed = dict(filename="new.py", previous_filename="calc.py", status="renamed",
+                   patch="@@ -8 +8,2 @@\n+guard()\n divide()")
+    with db.begin() as s:
+        run = Run(id=1, pr_id=1, head="b")
+        s.add_all([Pull(id=1, repo="org/demo", number=1), run])
+        issues = [Issue(pr_id=1, path="calc.py", line=n, snippet="divide()", status=status)
+                  for n, status in [(3, "fixed"), (8, "open"), (20, "pending")]]
+        s.add_all(issues)
+        result = dict(issues=[], checks=[], summary="ok", partial=False)
+        s.flush()
+        pipeline.reconcile(s, run, result, [renamed, dict(FILE, status="added")],
+                           {i.id: i.updated_at for i in issues})
+        assert [(i.path, i.line) for i in issues] == [("new.py", 3), ("new.py", 9), ("new.py", 21)]
+        assert calls == ["new.py"]
 
 
 def test_oversized_file_preserves_complete_hunks(sent, monkeypatch):

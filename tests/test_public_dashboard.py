@@ -57,7 +57,8 @@ def test_guest_permissions(public, method, path):
 def test_admin_writes(public):
     path = "/api/issues/1/status"
     assert public.post(path, auth=AUTH, headers={"Sec-Fetch-Site":"cross-site"}, json={"status":"fixed"}).status_code == 403
-    assert public.post(path, auth=AUTH, json={"status":"fixed"}).is_success
+    version = public.get("/api/issues/1", auth=AUTH).json()["issue"]["updated_at"]
+    assert public.post(path, auth=AUTH, json={"status":"fixed", "updated_at":version}).is_success
     assert public.get("/api/dashboard").json()["issues"][0]["status"] == "fixed"
 
 

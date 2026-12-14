@@ -135,7 +135,8 @@ def test_lifecycle(client):
     assert len(view["runs"]) == 3 and len(view["history"]) >= 2
     # 若复核有遗漏，管理员仍能手动重新打开同一问题。
     assert client.post("/api/issues/1/status", auth=AUTH,
-                       json={"status": "open", "reason": "仍有遗漏"}).is_success
+                       json={"status": "open", "reason": "仍有遗漏",
+                             "updated_at": view["issues"][0]["updated_at"]}).is_success
     assert data(client)["issues"][0]["status"] == "open"
 
 
@@ -239,7 +240,8 @@ def test_dismissed_during_failure(client):
     # 在首条行评写出前失败，保留已分析但没有远端评论编号的问题。
     git.publish = lambda *_: 1/0
     pipeline.process(client.db, 1, git, model)
-    assert client.post("/api/issues/1/status", auth=AUTH, json={"status": "dismissed"}).is_success
+    assert client.post("/api/issues/1/status", auth=AUTH,
+                       json={"status": "dismissed", "updated_at": data(client)["issues"][0]["updated_at"]}).is_success
     # 重试期间故障函数仍在，若沿用旧发布清单就会再次失败。
     assert client.post("/api/runs/1/retry", auth=AUTH).is_success
     pipeline.process(client.db, 1, git, model)
