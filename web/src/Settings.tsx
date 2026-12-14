@@ -124,6 +124,7 @@ export function Settings({demo,authenticated,signedIn}:{demo:boolean;authenticat
       <section className="panel">
         <div className="heading"><h2 className="row"><Robot size={22}/>大模型</h2>{test('model')}</div>
         <p className="muted">所有仓库共用此模型，请使用兼容 OpenAI 的接口。修改 API 地址时需重新输入 API Key。</p>
+        <p className="muted">已开启审查的仓库遇到高风险或证据不足的变更时，会自动深审。除差异外，相关文件路径和代码片段也可能发送给此模型。</p>
         {result('model')}
         {/* 模型地址只填写 API 前缀，后端负责追加聊天接口路径。 */}
         <Form.Item name="base_url" label="API 地址"><Input placeholder="https://api.openai.com/v1"/></Form.Item>

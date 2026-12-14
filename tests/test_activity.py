@@ -79,6 +79,8 @@ def test_demo_stages(client):
     with client.db() as s:
         job, = replay(s, 15)["jobs"]
         assert job["stage"] == "analyzing" and job["completed"] < job["total"]
+        deep, = replay(s, 28)["jobs"]
+        assert deep["stage"] == "deepening" and deep["files"] and deep["completed"] == 3
         assert job["pr_id"] in [p["id"] for p in view["prs"]]
         assert not replay(s, 44)["jobs"]
         assert all(r["status"] == "completed" for r in view["runs"])

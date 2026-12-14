@@ -2,13 +2,17 @@
 import os
 from datetime import datetime
 
+from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy import Text, cast, delete, exists, select, text, update
 
 from . import reviewer
 from .activity import Activity, report
+from .budget import Budget, BudgetExceeded
 from .rules import active_rules
-from .db import Comment, Issue, Pull, ReviewBatch, ReviewCoverage, Run, change, fields, now
+from .db import (Comment, DispatchLease, Issue, Pull, ReviewBatch, ReviewCoverage, ReviewFragments,
+                 Run, change, fields, now)
 from .github import GitHub, Superseded
+from .review.context import CodeContext
 from .run_state import ReviewTarget, current_run_id
 from .settings import allowed, stored
 from .repositories import lookup, permits
@@ -17,6 +21,9 @@ from .repositories import lookup, permits
 def require_current(s, run, *, lock=False):
     pr = s.get(Pull, run.pr_id, with_for_update=lock)
     if pr.state != "open" or current_run_id(s, pr) != run.id:
+        raise Superseded
+    policy = lookup(s, pr.repo)
+    if policy and not permits(policy, pr.installation):
         raise Superseded
 
 
@@ -88,6 +95,7 @@ def reconcile(s, run, result, delta, versions):
     for item in result["issues"]:
         # 路径、规则、代码证据相同才考虑复用。重复代码在不同位置仍是独立的问题。
         match = next((i for i in existing if i.path == item["path"] and i.line == item["line"]
+                      and i.side == item.get("side", "RIGHT")
                       and i.snippet.strip() == item["snippet"].strip() and i.type == item["type"]
                       and (i.rule == item["rule"] or i.title == item["title"])), None)
         if match:
@@ -118,9 +126,13 @@ def reconcile(s, run, result, delta, versions):
     if run.partial and "incomplete_files" in result:
         # 与问题、坐标和发布清单一起提交。没有可靠的文件记录时，下一轮不能猜测覆盖范围。
         missing = set(result["incomplete_files"])
-        missing.update(i.path for i in existing if i.id in conflicts)
+        changed_paths = {i.path for i in existing if i.id in conflicts}
+        missing.update(changed_paths)
         if missing:
             s.add(ReviewCoverage(run_id=run.id, incomplete_files=sorted(missing)))
+            parts = {k: v for k, v in result.get("fragments", {}).items() if k not in changed_paths}
+            if parts:
+                s.add(ReviewFragments(run_id=run.id, completed=parts))
             run.summary = f"本轮有 {len(missing)} 个文件未完整覆盖。\n" + run.summary
 
 
@@ -136,6 +148,25 @@ def _supplement(files, changes, missing):
             targets[path] = file
             count += 1
     return list(targets.values()), count
+
+
+def _restore_comparisons(git, covered, delta, check):
+    # 上次推送撤回的代码可能已不在 PR 中。只对本次没有再修改的缺口取回原比较，
+    # 同一对提交共用一次请求。历史比较仅给审查器使用，不能再次迁移问题坐标。
+    targets = {f["filename"] for f in delta}
+    comparisons = {}
+    for path, saved in covered.items():
+        if "comparison" not in saved:
+            continue
+        source = saved["comparison"]
+        pair = source["base"], source["head"]
+        if pair not in comparisons:
+            check()
+            comparisons[pair] = {f["filename"]: f for f in git.compare(*pair) or []}
+        if path not in targets:
+            # 整个文件已撤回时仍需复核历史问题，但不允许新增行评。
+            delta.append(comparisons[pair].get(path, dict(filename=path)))
+    return comparisons
 
 
 def analyze(db, run, git, model, config=None):
@@ -155,6 +186,7 @@ def analyze(db, run, git, model, config=None):
         prior = s.get(Activity, previous.id) if previous else None
         changed = rules != (prior.rules if prior else [])
         coverage = s.get(ReviewCoverage, previous.id) if previous and previous.status == "partial" else None
+        fragments = s.get(ReviewFragments, previous.id) if coverage else None
         # 已处理问题不送入模型，但新发现也可能匹配它们，需保留版本以防重开刚确认的修复。
         versions = dict(s.execute(select(Issue.id, Issue.updated_at).filter_by(pr_id=run.pr_id)).all())
         pending = [fields(i) for i in s.scalars(select(Issue).filter_by(pr_id=run.pr_id)
@@ -173,10 +205,13 @@ def analyze(db, run, git, model, config=None):
             elif coverage and coverage.incomplete_files:
                 delta, supplementary = _supplement(files, history_delta, set(coverage.incomplete_files))
 
-    def batch(completed, total, paths):
+    def check():
         # Webhook 可在上一批等待模型时到达，不再为过期提交发起下一次请求。
         with db() as s:
             require_current(s, run)
+
+    def batch(completed, total, paths):
+        check()
         report(db, run.id, "analyzing", completed, total, paths)
 
     def usage(tokens):
@@ -194,8 +229,36 @@ def analyze(db, run, git, model, config=None):
 
     # 正式审查器在发起每批请求前报告当前文件；测试替身只需提供审查结果。
     if model is None:
+        covered, originals = {}, {}
+        if fragments and delta is not None:
+            touched = {p for f in history_delta for p in (f["filename"], f.get("previous_filename"))}
+            covered = {p: saved for p, saved in fragments.completed.items() if p not in touched}
+            originals = _restore_comparisons(git, covered, delta, check)
+        context = None
+        if callable(getattr(git, "code_tree", None)):
+            # 同时核对本轮推送前的路径，避免敏感文件改名后被当成普通源码。
+            prior_files = [dict(filename=p, previous_filename=s["comparison"]["before"])
+                           for p, s in covered.items() if "comparison" in s]
+            context = CodeContext(git, run.head, files + (history_delta or []) + prior_files, check)
         result = reviewer.review(files, pending, delta, rules=rules, progress=batch, config=config,
-                                 usage=usage, checkpoint=checkpoint, history_delta=history_delta)
+                                 usage=usage, checkpoint=checkpoint, history_delta=history_delta,
+                                 covered=covered, originals=originals,
+                                 budget=git.budget, context=context,
+                                 deep_progress=lambda paths: report(db, run.id, "deepening", files=paths))
+        if result["partial"]:
+            missing = set(result["incomplete_files"])
+            for path in missing.intersection(covered):
+                if "comparison" in covered[path]:
+                    result["fragments"].setdefault(path, {})["comparison"] = covered[path]["comparison"]
+            for file in history_delta or []:
+                path = file["filename"]
+                if path not in missing:
+                    continue
+                before = file.get("previous_filename", path)
+                lines = {str(i["id"]): i["line"] for i in pending if i["path"] == before}
+                if lines or path != before or "\n-" in (file.get("patch") or ""):
+                    result["fragments"].setdefault(path, {})["comparison"] = dict(
+                        base=previous.head, head=run.head, before=before, lines=lines)
     else:
         result = model(files, pending, delta)
     report(db, run.id, "validating")
@@ -216,7 +279,9 @@ def analyze(db, run, git, model, config=None):
         if supplementary:
             row.summary = f"根据上轮覆盖记录，本轮计划补审 {supplementary} 个文件。\n" + row.summary
         # 完整结果与断点清理同事务提交，发布失败时沿用原有发布重试逻辑。
-        s.execute(delete(ReviewBatch).filter_by(run_id=run.id))
+        # 新版本已落库，旧失败轮次不能再重试，及时清除其含代码片段的临时断点。
+        obsolete = select(Run.id).where(*history, Run.status == "failed")
+        s.execute(delete(ReviewBatch).where((ReviewBatch.run_id == run.id) | ReviewBatch.run_id.in_(obsolete)))
     return True
 
 
@@ -263,6 +328,7 @@ def publish(db, run_id, git):
 
 
 def process(db, run_id, git=None, model=None):
+    budget = Budget()
     # Redis 可能重复投递。数据库的条件更新保证同一轮只有一个执行者。
     with db.begin() as s:
         claimed = s.execute(update(Run).filter_by(id=run_id, status="queued")
@@ -270,6 +336,7 @@ def process(db, run_id, git=None, model=None):
         # 没有抢到任务就直接退出，不能改写另一个执行者的状态。
         if not claimed.rowcount:
             return
+        s.execute(delete(DispatchLease).filter_by(run_id=run_id))
         run = s.get(Run, run_id)
         pr = s.get(Pull, run.pr_id)
         target = s.get(ReviewTarget, run.pr_id)
@@ -303,6 +370,7 @@ def process(db, run_id, git=None, model=None):
                 finish(s, s.get(Run, run_id), "stale")
             return
         git = git or GitHub(pr.installation, pr.repo, pr.number, config=config)
+        git.budget = budget
         git.expected_base = target.base_ref if target else ""
         # 仅当提交仍然有效且成功发布后，才能给出完成或部分完成状态。
         status = "stale"
@@ -322,17 +390,24 @@ def process(db, run_id, git=None, model=None):
             # 上次已保存模型响应时从发布步骤继续，不重复消耗 Token。
             if run.publish_ids is not None or analyze(db, run, git, model, config):
                 stage = "发布 GitHub 评论"
+                budget.start_publish()
+                budget.timeout(20)
                 report(db, run_id, "publishing")
                 # 同一 PR 的远程写入必须串行，否则慢请求可能覆盖后发的汇总。
                 # 两参数咨询锁与 Webhook 的单参数锁独立，不阻塞入队和人工处理。
                 with db.begin() as guard:
                     if guard.bind.dialect.name == "postgresql":
+                        guard.execute(text("SELECT set_config('lock_timeout', :ms, true)"),
+                                      {"ms": str(int(1000 * budget.timeout(60)))})
                         guard.execute(text("SELECT pg_advisory_xact_lock(1, :id)"), {"id": run.pr_id})
+                    budget.timeout(20)
                     status = publish(db, run_id, git)
         elif target and target.conflicting:
             correct_conflict(db, pr, run, remote)
     except Superseded:
         status = "stale"
+    except (BudgetExceeded, SoftTimeLimitExceeded):
+        status, error = "failed", f"{stage}时间预算耗尽，可重试继续本轮"
     except reviewer.BatchError as exc:
         # 仅展示由审查器从固定原因构造的提示，不透传第三方异常正文。
         status, error = "failed", str(exc)

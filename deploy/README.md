@@ -25,7 +25,7 @@
 ```sh
 cd /opt/pr-agent
 docker compose -p pr-agent -f compose.yaml -f deploy/compose.server.yaml ps
-docker compose -p pr-agent -f compose.yaml -f deploy/compose.server.yaml logs --tail=60 api worker
+docker compose -p pr-agent -f compose.yaml -f deploy/compose.server.yaml logs --tail=60 api worker dispatcher repository-worker beat
 curl -fsS http://127.0.0.1:18472/health
 ```
 
@@ -40,15 +40,23 @@ flowchart TD
   M[访客或管理员浏览器] -->|HTTPS 看板和管理接口| N
   API -->|签名校验后记录投递和待执行任务| DB[(PostgreSQL)]
   B[Celery Beat] -->|周期调度| R[(Redis)]
-  R -->|任务消息| W[Celery Worker]
+  API -->|仓库授权变化| R
+  R -->|dispatch| D[调度 Worker]
+  D -->|取排队任务与租约| DB
+  D -->|审查编号| R
+  R -->|repositories| S[仓库同步 Worker]
+  S -->|读取授权清单| GH
+  S -->|更新授权| DB
+  R -->|reviews| W[审查 Worker]
   W -->|领取任务、记录进度与结果| DB
   W -->|按安装授权获取差异、发布行评与汇总| GH
-  W -->|变更、规则、历史问题| AI[统一模型 API]
+  W -->|变更、规则、历史问题和按需查询的代码片段| AI[统一模型 API]
   AI -->|结构化审查结果| W
 ```
 
 - API 和 Worker 使用同一个应用镜像，分别运行在独立容器。React 和 Ant Design 在构建时打包为静态文件，由 FastAPI 提供。后台状态通过轮询读取。
-- 原始投递先验签，再按投递 ID 和提交版本去重。数据库记录是任务事实来源。Beat 每 5 秒触发扫描，队列传递任务编号，Worker 通过数据库条件更新领取任务。Worker 并发 2，Beat 与 Worker 共用一个容器，当前只运行一份该服务。
+- 升级前备份数据库和密钥，等待旧审查完成并停掉旧版内嵌 Beat。首次启动会补建评论版本、分片指纹和投递租约表，为历史问题补充默认值为 `RIGHT` 的 `side` 列，并补建索引。大库应在低峰升级并预留建索引时间。
+- 每套部署保持一个独立的 `beat`。它每 5 秒触发 `dispatcher` 扫描，每分钟唤醒 `repository-worker` 检查同步。审查服务 `worker` 默认并发 2，可独立扩容。数据库事务保证审查编号只被领取一次，未领取的投递租约 60 秒后可重新调度。检查排队问题时需同时核对 Beat、调度器、Redis 和审查进程，首页心跳仅代表审查进程。
 - 首轮读取完整 PR 差异。后续优先增量分析，审查规则变化或基线不可用时回退到完整差异。发布前核验提交、行号和证据。回复及讨论状态由 Webhook 更新，后续提交再次复核历史问题。
-- 同一 GitHub App 可以有多个安装。新增或移除仓库授权时自动同步清单，并保留每 15 分钟的定时同步，仓库可选不同规则，模型由系统统一配置。模型仅接收审查所需变更及上下文，服务商需获准处理这些代码。
+- 同一 GitHub App 可以有多个安装。授权变更经独立队列同步，另有每 15 分钟的定时同步。**所有开启审查的仓库**遇到高风险或证据不足的变更时会自动深审。模型可能接收差异之外的文件路径和同一提交的相关代码片段。确认服务商获准处理这些内容后再启用仓库。范围和限额见[自动深审说明](../README.md#自动深审与代码范围)。
 - 单机部署的数据库卷能跨容器重建保留数据，不能防范主机故障。数据库、部署密钥和恢复演练需要单独安排。

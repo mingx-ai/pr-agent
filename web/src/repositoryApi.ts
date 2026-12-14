@@ -12,6 +12,7 @@ export type RepoRule={id:number;title:string;enabled:boolean}
 // 同步出错仍可返回上次的清单，错误提示与成功同步时间可以同时存在。
 export type Inventory={
   items:Repository[];rules:RepoRule[];synced_at:string;error:string
+  page:number;total:number;count:number;active:number
 }
 
 // 过期、排队、执行中的任务尚无可评估的完整结论，分母不计入这些任务。
@@ -38,10 +39,12 @@ async function request<T>(path:string,init?:RequestInit):Promise<T> {
 }
 
 // 仅管理员主动刷新时同步 GitHub，进入页面和保存配置后直接读取本地清单。
-export async function loadRepositories(refresh?:{readOnly:boolean;onSynced:(message:string)=>void}) {
+export async function loadRepositories(refresh?:{readOnly:boolean;onSynced:(message:string)=>void},
+  filter?:{page:number;q:string},signal?:AbortSignal) {
   // 先报告同步成功，后续读取失败时仍可区分两次请求的结果。
   if(refresh&&!refresh.readOnly) refresh.onSynced((await syncRepositories()).message)
-  return request<Inventory>('').catch(()=>{throw new Error('读取仓库列表失败，请刷新重试。')})
+  const path=filter?'?'+new URLSearchParams({page:String(filter.page),q:filter.q.trim()}):''
+  return request<Inventory>(path,{signal}).catch(()=>{throw new Error('读取仓库列表失败，请刷新重试。')})
 }
 export const syncRepositories=()=>request<{message:string}>('/sync',{method:'POST'})
 

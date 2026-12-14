@@ -124,14 +124,14 @@ def replay(s, second=None):
     result = dict(online=True, heartbeat=clock.isoformat(), queued=0, jobs=[], latest_id=run.id, demo=True)
     if t >= 40:
         return result
-    stage = ("preparing" if t < 4 else "fetching" if t < 8 else "analyzing" if t < 32
+    stage = ("preparing" if t < 4 else "fetching" if t < 8 else "analyzing" if t < 26 else "deepening" if t < 32
              else "validating" if t < 36 else "publishing")
     # 每个阶段仅呈现当时已知的信息，获取变更之前不显示虚构的完成百分比。
     files = ["payment.py", "orders.py", "inventory.py", "test_payment.py"]
     complete = max(0, min(4, (t-8)//6))
     result["jobs"].append(dict(id=run.id, pr_id=pr.id, repo=pr.repo, number=pr.number, title=pr.title,
                                head=run.head, stage=stage, completed=complete, total=4 if t>=8 else 0,
-                               files=files[complete:complete+1] if stage == "analyzing" else [],
+                               files=files[complete:complete+1] if stage in ("analyzing", "deepening") else [],
                                started_at=(clock-timedelta(seconds=t)).isoformat(), updated_at=clock.isoformat(),
                                rule_count=len(s.get(Activity, run.id).rules)))
     return result

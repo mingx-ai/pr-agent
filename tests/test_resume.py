@@ -9,6 +9,46 @@ from app import main, pipeline, reviewer
 from app.db import Issue, Pull, ReviewBatch, Run, connect
 
 
+@pytest.mark.parametrize("bad,expected,missing", [
+    ({"b"}, "abbcd", ["a.py", "b.py"]),
+    ({"b", "c"}, "abbcc", ["a.py", "b.py", "c.py", "d.py"]),
+    ({"a", "b"}, "aabb", None),
+    ({"a"}, "aabcd", ["a.py"]),
+])
+def test_broken_json_isolates_batches_and_counts_every_call(monkeypatch, bad, expected, missing):
+    monkeypatch.setattr(reviewer, "MAX_CHARS", 155)
+    files = [dict(filename=f"{c}.py", patch="@@ -0,0 +1 @@\n+call()") for c in "abcd"]
+    calls, usage, saved = [], [], []
+
+    def complete(messages, *args):
+        item, = json.loads(messages[1]["content"])
+        c = item["path"][0]
+        calls.append(c)
+        issue = dict(path=item["path"], line=1, snippet="call()", title="检查参数", description="描述",
+                     suggestion="建议", rule="input", severity="medium", type="bug")
+        # 第一批的合法发现没有完整断点，其他批的坏 JSON 不应使其丢失。
+        issues = [issue, dict(issue, line=False)] if c == "a" else [issue]
+        content = "private-output" if c in bad else json.dumps(dict(summary="ok", issues=issues, checks=[]))
+        return dict(choices=[dict(message=dict(content=content))], usage=dict(total_tokens=11))
+
+    monkeypatch.setattr(reviewer, "_completion", complete)
+    def run():
+        return reviewer.review(files, [], None, usage=usage.append,
+                               checkpoint=lambda *args: saved.append(args[0]) if len(args) == 3 else None)
+    if missing is None:
+        with pytest.raises(reviewer.BatchError, match="JSON"):
+            run()
+        assert not saved
+    else:
+        result = run()
+        assert result["partial"] and result["incomplete_files"] == missing
+        assert [i["path"] for i in result["issues"]] == [c+".py" for c in expected if c not in bad]
+        assert saved == [i for i,c in enumerate("abcd") if c+".py" not in missing]
+        assert "private-output" not in json.dumps(result) and "JSON" in result["summary"]
+        assert result["tokens"] == sum(usage)
+    assert "".join(calls) == expected and usage == [11]*len(expected)
+
+
 @pytest.mark.parametrize("retry_code, expected_calls, expected_tokens", [
     ("return a / b", ["b.py"], 44),
     ("return c / d", ["a.py", "b.py"], 55),
@@ -23,7 +63,7 @@ def test_resume_after_invalid_batch(tmp_path, monkeypatch, retry_code, expected_
     api = TestClient(main.create_app(db))
     # 一个文件能完整放下，两个文件必须拆成两批。
     monkeypatch.setattr(reviewer, "MAX_CHARS", 155)
-    git = Mock(bot="review[bot]")
+    git = Mock(bot="review[bot]", code_tree=None)
     git.pr.return_value = {"state":"open", "head":{"sha":"abc"}}
     git.files.return_value = [dict(filename=name, patch="@@ -0,0 +1 @@\n+return a / b")
                               for name in ("a.py", "b.py")]

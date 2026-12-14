@@ -1,6 +1,8 @@
 **
 !app/
 !app/*.py
+!app/review/
+!app/review/*.py
 !requirements.txt
 !web/
 !web/package*.json

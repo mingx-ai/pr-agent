@@ -114,10 +114,10 @@ def test_locations_only_for_requested_issues_in_repository(client):
     with client.db.begin() as s:
         s.add_all([Pull(id=i, repo=name, number=i) for i, name in enumerate(["one/a", "one/b"], 1)])
         s.add_all(Issue(id=i, pr_id=1 if i < 3 else 2, path="file", line=i) for i in (1, 2, 3))
-        s.add(Issue(id=2147483647, pr_id=1, path="file", line=4))
+        s.add(Issue(id=2147483647, pr_id=1, path="file", line=4, side="LEFT"))
     url = "/api/pulls/1/issue-locations"
     assert client.get(url, params={"ids": "2,3"}, auth=AUTH).json() == {"2": {"path": "file", "line": 2}}
-    assert "2147483647" in client.get(url, params={"ids": "2147483647"}, auth=AUTH).json()
+    assert client.get(url, params={"ids": "2147483647"}, auth=AUTH).json()["2147483647"]["side"] == "LEFT"
     for invalid in ("", "a", "1,2,", ",".join(["1"] * 101)):
         assert client.get(url, params={"ids": invalid}, auth=AUTH).status_code == 422
 

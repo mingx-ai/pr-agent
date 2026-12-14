@@ -5,11 +5,11 @@ from fastapi import HTTPException
 from .db import Issue, Pull
 from .github import GitHub
 from .repositories import lookup, permits
-from .reviewer import HUNK, SKIP
+from .review.diff import HUNK, SKIP
 from .settings import allowed, stored
 
 
-def context(comment, snippet):
+def context(comment, snippet, side="RIGHT"):
     # GitHub 行评的 diff_hunk 可能在评论行截断，不能要求完整块长度或套用当前 PR 坐标。
     hunk, path = comment.get("diff_hunk"), comment.get("path")
     if not isinstance(hunk, str) or not isinstance(path, str) or not path or SKIP.search(path):
@@ -17,7 +17,7 @@ def context(comment, snippet):
     header, _, body = hunk.partition("\n")
     match = HUNK.fullmatch(header)
     line = comment.get("original_line") or comment.get("line")
-    if not match or comment.get("side") != "RIGHT" or type(line) is not int or line < 1:
+    if not match or comment.get("side") != side or type(line) is not int or line < 1:
         return None
     old, new = int(match[1]), int(match[3])
     rows = []
@@ -28,8 +28,8 @@ def context(comment, snippet):
         if not row or row[0] not in " +-":
             return None
         sign, text = row[0], row[1:]
-        if sign != "-" and new == line:
-            if sign != "+" or text.strip() != snippet.strip():
+        if (side == "RIGHT" and sign != "-" and new == line) or (side == "LEFT" and sign != "+" and old == line):
+            if sign != ("-" if side == "LEFT" else "+") or text.strip() != snippet.strip():
                 return None
             target = len(rows)
         rows.append(dict(old=None if sign == "+" else old, new=None if sign == "-" else new,
@@ -99,6 +99,8 @@ def issue_code(db, issue_id, demo, readonly=False):
         if not readonly:
             pr, git = _repository(db, issue.pr_id, public=False)
         if not issue.comment_id:
+            if issue.side == "LEFT":
+                return local
             # 未发布的记录没有行评差异。只展示提交中同路径、同行号且原文一致的源码。
             line = issue.line
             if not pr.head or not line or line < 1 or ".." in issue.path.split("/"):
@@ -112,7 +114,7 @@ def issue_code(db, issue_id, demo, readonly=False):
             return local
         comment = git.review_comment(issue.comment_id)
         if isinstance(comment, dict) and comment.get("id") == issue.comment_id:
-            return context(comment, issue.snippet) or local
+            return context(comment, issue.snippet, issue.side) or local
     except (httpx.HTTPError, HTTPException, OSError, ValueError, KeyError, TypeError):
         return local
     return local

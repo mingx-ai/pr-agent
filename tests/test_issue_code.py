@@ -196,3 +196,18 @@ def test_guest_cannot_fall_back_to_local_code_if_visibility_check_fails(synced, 
     assert response.status_code == 503
     assert SNIPPET not in response.text and "private upstream details" not in response.text
     assert client.get(PATH, auth=AUTH).json()["snippet"] == SNIPPET
+
+
+def test_deleted_line_uses_old_side_with_no_head_source_fallback(portal, monkeypatch):
+    client, db = portal
+    with db.begin() as s:
+        issue = s.get(Issue, 1)
+        issue.side, issue.line, issue.snippet = "LEFT", 6, "return 0"
+    monkeypatch.setattr(GitHub, "review_comment", lambda *a: dict(COMMENT, original_line=6, side="LEFT"))
+    data = client.get(PATH, auth=AUTH).json()
+    assert data["line"] == 6 and data["rows"][1]["kind"] == "delete"
+    with db.begin() as s:
+        s.get(Issue, 1).comment_id = None
+        s.get(Pull, 1).head = "a" * 40
+    monkeypatch.setattr(GitHub, "source", lambda *a: pytest.fail("deleted line has no head position"))
+    assert not client.get(PATH, auth=AUTH).json()["rows"]

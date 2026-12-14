@@ -59,3 +59,13 @@ test('仓库刷新按权限同步，首次加载只读本地列表',async t=>{
   assert.deepEqual(notices,['已同步'])
   assert.deepEqual(inventory.items,[])
 })
+
+test('仓库检索和分页参数编码后交由后端处理',async t=>{
+  const paths:string[]=[]
+  t.mock.method(globalThis,'fetch',async(url:string)=>{
+    paths.push(url)
+    return Response.json({items:[],total:0,page:1,count:0,active:0})
+  })
+  await loadRepositories(undefined,{page:2,q:'team/a&b'})
+  assert.deepEqual(paths,['/api/repositories?page=2&q=team%2Fa%26b'])
+})

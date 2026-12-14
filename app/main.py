@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.security import HTTPBasic
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -13,10 +14,10 @@ from sqlalchemy import func, select, update
 
 from . import sessions
 from .dashboard import register_dashboard
-from .db import Comment, Event, History, Issue, Pull, Run, connect, fields, now
+from .db import Comment, Event, History, Issue, Pull, ReviewCoverage, Run, connect, fields, now
 from .hooks import receive
 from .issue_code import issue_code, require_public
-from .repositories import register_repositories, synchronize
+from .repositories import lookup, permits, register_repositories, synchronize
 from .settings import allowed, register_settings, stored
 from .rules import register_rules
 from .activity import register_activity
@@ -54,6 +55,20 @@ def visitor_row(row, index):
     raise TypeError("未定义的访客数据类型")
 
 
+def request_sync(db):
+    # 本地未配置队列时仍支持单进程。正式部署中，API 只发出不含仓库数据的调度信号。
+    if not os.getenv("REDIS_URL"):
+        return synchronize(db, automatic=True)
+    from kombu.exceptions import OperationalError
+    from .worker import sync_repositories
+
+    try:
+        sync_repositories.apply_async(expires=60, retry=False)
+    except OperationalError:
+        # 投递记录与待同步标记已提交。队列恢复后由每分钟的检查补拉。
+        pass
+
+
 class Decision(BaseModel):
     # 由请求模型限定后台可选状态，拼写错误会在进入数据库事务前被拒绝。
     status: Literal["open", "pending", "fixed", "accepted", "dismissed"]
@@ -76,6 +91,11 @@ def create_app(db=None, *, demo=False):
     # 202 表示事件已受理，审查结果仍需等待后台任务完成。
     @app.post("/webhook", status_code=202)
     async def webhook(request: Request, background: BackgroundTasks):
+        # 只在事件循环读取原始报文。同步查配置、等待 PR 锁及提交事务都放到同一工作线程。
+        raw = await request.body()
+        return await run_in_threadpool(handle_webhook, raw, request.headers, background)
+
+    def handle_webhook(raw, headers, background):
         # 同一次投递使用相同版本的签名密钥和仓库范围。
         config = None if demo else stored(db)
         secret = config["webhook_secret"] if config else os.getenv("WEBHOOK_SECRET")
@@ -83,15 +103,14 @@ def create_app(db=None, *, demo=False):
         if not secret or demo:
             raise HTTPException(503, "未启用 GitHub 接入")
         # 签名覆盖原始字节。请求解析和入库在校验之后才执行。
-        raw = await request.body()
         # 即使 JSON 含义相同，重新序列化也可能改变空格或字段顺序。
         expected = "sha256=" + hmac.new(secret.encode(), raw, "sha256").hexdigest()
         # 使用专用比较函数，避免普通字符串比较在首个不同字节处提前返回。
-        if not hmac.compare_digest(expected.encode(), request.headers.get("x-hub-signature-256", "").encode()):
+        if not hmac.compare_digest(expected.encode(), headers.get("x-hub-signature-256", "").encode()):
             raise HTTPException(401, "签名无效")
         # 投递 ID 用于识别重发，事件类型决定按哪一种消息格式解析。
-        delivery = request.headers.get("x-github-delivery")
-        event = request.headers.get("x-github-event")
+        delivery = headers.get("x-github-delivery")
+        event = headers.get("x-github-event")
         if not delivery or not event:
             raise HTTPException(400, "缺少投递标识")
         try:
@@ -102,9 +121,9 @@ def create_app(db=None, *, demo=False):
                 return {"status": "ignored"}
             with db.begin() as s:
                 status = receive(s, delivery, event, payload)
-            # 先提交投递记录并返回 202，再在线程池中拉取授权清单。
+            # 先提交投递记录并返回 202，再通知同步任务。
             if status == "sync_requested":
-                background.add_task(synchronize, db, automatic=True)
+                background.add_task(request_sync, db)
             return {"status": status}
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             # 仅返回错误类别，避免把含私有仓库内容的原始消息回显给请求方。
@@ -155,7 +174,7 @@ def create_app(db=None, *, demo=False):
                 q = select(table).order_by(table.id.desc())
                 if table is Event:
                     # 投递 ID 无法反映时间先后，按接收时间选择最近的 300 条事件。
-                    q = select(Event).order_by(Event.created_at.desc()).limit(300)
+                    q = select(Event).order_by(Event.created_at.desc(), Event.id.desc()).limit(300)
                 if request.state.readonly:
                     return [visitor_row(r, i) for i, r in enumerate(s.scalars(q))]
                 return [fields(r, *exclude) for r in s.scalars(q)]
@@ -165,7 +184,7 @@ def create_app(db=None, *, demo=False):
                 columns = [Issue.id, Issue.pr_id, Issue.title, Issue.severity, Issue.type, Issue.status,
                            Issue.thread_resolved, Issue.created_at, Issue.updated_at]
                 if not request.state.readonly:
-                    columns.extend([Issue.path, Issue.line])
+                    columns.extend([Issue.path, Issue.line, Issue.side])
                 defaults = {"path": "", "line": 0} if request.state.readonly else {}
                 issues = [dict(r, comment_count=counts.get(r["id"], 0), **defaults)
                           for r in s.execute(select(*columns).order_by(Issue.id.desc())).mappings()]
@@ -186,11 +205,12 @@ def create_app(db=None, *, demo=False):
             pr = verified[0] if verified else s.get(Pull, pr_id)
             if not pr:
                 raise HTTPException(404)
-            q = select(Issue.id, Issue.path, Issue.line).join(Pull).where(
+            q = select(Issue.id, Issue.path, Issue.line, Issue.side).join(Pull).where(
                 Pull.repo == pr.repo, Pull.installation == pr.installation)
             if ids is not None:
                 q = q.where(Issue.id.in_([int(i) for i in ids.split(",")]))
-            return {row.id: dict(path=row.path, line=row.line) for row in s.execute(q)}
+            return {row.id: dict(path=row.path, line=row.line, **({"side": "LEFT"} if row.side == "LEFT" else {}))
+                    for row in s.execute(q)}
 
     @api.get("/issues/{issue_id}")
     def detail(issue_id: int, request: Request):
@@ -222,6 +242,25 @@ def create_app(db=None, *, demo=False):
             s.add(History(issue_id=issue_id, status=decision.status,
                           reason="人工处理 · " + (decision.reason.strip() or "后台更新")))
             return {"status": decision.status}
+
+    @api.post("/runs/{run_id}/supplement", status_code=202)
+    def supplement(run_id: int):
+        config = None if demo else stored(db)
+        with db.begin() as s:
+            # 持有 PR 锁之后再判断当前轮次。一个请求成功后，同一按钮的并发请求即过期。
+            run = s.get(Run, run_id)
+            if not run:
+                raise HTTPException(404)
+            pr = s.get(Pull, run.pr_id, with_for_update=True)
+            coverage = s.get(ReviewCoverage, run.id)
+            policy = lookup(s, pr.repo)
+            if (demo or run.status != "partial" or not coverage or not coverage.incomplete_files
+                    or pr.state != "open" or current_run_id(s, pr) != run.id
+                    or not allowed(config, pr.repo) or (policy and not permits(policy, pr.installation))):
+                raise HTTPException(409, "仅可补审已启用仓库中当前开放 PR 的未覆盖文件")
+            # 上轮的分析和用量已落库，不能复用失败重试的发布清单。
+            s.add(Run(pr_id=pr.id, head=pr.head, mode="incremental"))
+            return {"status": "queued"}
 
     @api.post("/runs/{run_id}/retry")
     def retry(run_id: int):

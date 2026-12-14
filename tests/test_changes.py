@@ -4,6 +4,7 @@ import json
 import pytest
 
 from app import pipeline, reviewer
+from app.review import diff
 from app.db import Issue, Pull, Run, connect
 
 OLD = dict(id=4, path="calc.py", line=8, snippet="divide()", title="除零", description="分母为零")
@@ -67,13 +68,13 @@ def test_move_relocates_line_without_marking_fixed(sent):
 def test_reconcile_parses_renamed_file_once_for_all_issues(monkeypatch):
     db = connect("sqlite://")
     calls = []
-    parse = reviewer._parse
+    parse = diff._parse
 
     def counted(file):
         calls.append(file["filename"])
         return parse(file)
 
-    monkeypatch.setattr(reviewer, "_parse", counted)
+    monkeypatch.setattr(diff, "_parse", counted)
     renamed = dict(filename="new.py", previous_filename="calc.py", status="renamed",
                    patch="@@ -8 +8,2 @@\n+guard()\n divide()")
     with db.begin() as s:
@@ -149,7 +150,8 @@ def test_large_mixed_hunk_splits_between_edits(sent, monkeypatch):
     result = reviewer.review([dict(FILE, patch=patch)], [], None)
     assert not result["partial"]
     assert [item["reportable"] for item in sent] == [[5], [7]]
-    assert "-a" in sent[0]["patch"] and "-b" in sent[1]["patch"]
+    assert [item["deleted"] for item in sent] == [[5], [7]]
+    assert "-[5] a" in sent[0]["patch"] and "-[7] b" in sent[1]["patch"]
 
 
 def test_correction_visible_without_copying_code_into_summary(monkeypatch):

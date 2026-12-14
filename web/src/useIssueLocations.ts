@@ -4,7 +4,7 @@ import {apiFetch} from './session'
 
 // 只为当前可见的问题补位置。每个请求都要实时核验仓库公开性，限制同时访问 GitHub 的数量。
 export function useIssueLocations(rows?:IssueRow[]) {
-  const [locations,setLocations]=useState<Record<number,{path:string;line:number}>>({})
+  const [locations,setLocations]=useState<Record<number,Pick<IssueRow,'path'|'line'|'side'>>>({})
   useEffect(()=>{
     setLocations({})
     if(!rows?.length) return

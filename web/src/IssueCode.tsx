@@ -41,12 +41,13 @@ export function IssueCode({issue}:{issue:Issue}) {
   }
   const path=code?.path||issue.path
   const line=code?.line||issue.line
+  const deleted=issue.side==='LEFT'
   const historical=path!==issue.path||line!==issue.line
   return <section className="review-code" aria-label="问题代码">
     <div className="file-bar">
       <button type="button" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>
         <CaretDown size={15}/><FileCode size={17}/><code>{path}</code>
-        <span>{code?.head?code.head.slice(0,8)+' · ':historical?'原行评 · ':''}L{line}</span>
+        <span>{code?.head?code.head.slice(0,8)+' · ':historical?'原行评 · ':''}{deleted?'删除行 · ':''}L{line}</span>
       </button>
       {code?.snippet&&<button className="copy-line" onClick={copyLine} aria-label="复制问题代码" title="复制问题代码">
         {copy==='已复制'?<Check size={16}/>:<Copy size={16}/>}<span aria-live="polite">{copy||'复制代码'}</span>
@@ -57,7 +58,7 @@ export function IssueCode({issue}:{issue:Issue}) {
         :!code?<div className="code-note" role="status">正在加载代码…</div>
         :code.rows.length?<div className={code.head?'diff-scroll source-lines':'diff-scroll'} tabIndex={0} aria-label={code.head?'提交源码':'代码差异'}>
           <table><tbody>{code.rows.map((row,index)=>
-            <tr key={index} className={row.kind+(row.new===line?' target-line':'')}>
+            <tr key={index} className={row.kind+((deleted?row.old:row.new)===line?' target-line':'')}>
               <td>{row.old}</td><td>{row.new}</td><td>{row.kind==='add'?'+':row.kind==='delete'?'−':' '}</td>
               <td><Suspense fallback={row.text}><Highlight path={path} text={row.text}/></Suspense></td>
             </tr>)}</tbody></table>

@@ -1,7 +1,7 @@
 """GitHub 授权清单与本地审查策略。同步只覆盖远端字段，撤权保留历史。"""
 from datetime import datetime, timedelta
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import JSON, BigInteger, Boolean, Column, Integer, Text, func, select, update
 
@@ -148,19 +148,37 @@ def register_repositories(api, db, demo, read):
     bootstrap(db, demo)
 
     @api.get("/repositories")
-    def listing():
+    def listing(page: int | None = Query(None, ge=1), q: str = ""):
         # 系统配置只用于判断允许范围，仓库列表不返回模型和凭据。
         config = read() if demo else stored(db)
         with db() as s:
             state = s.get(SyncState, 1)
-            totals = metrics(s)
+            # 开启数按所有仓库计算，累计审查指标只查本页仓库。
+            active = Repository.authorized & Repository.enabled
+            if config and config["repositories"]:
+                active &= func.lower(Repository.name).in_([r.lower() for r in config["repositories"]])
+            count, enabled = s.execute(select(func.count(), func.count().filter(active))
+                                       .select_from(Repository)).one()
+            query = select(Repository).order_by(func.lower(Repository.name), Repository.id)
+            total = count
+            if q.strip():
+                query = query.where(Repository.name.icontains(q.strip(), autoescape=True))
+                total = s.scalar(select(func.count()).select_from(query.order_by(None).subquery()))
+            # 旧客户端不传 page 时继续返回完整清单。
+            if page is not None:
+                page = min(page, max(1, (total + 11) // 12))
+                query = query.limit(12).offset(12*(page-1))
+            rows = list(s.scalars(query))
+            names = [r.name.lower() for r in rows] if page is not None or q.strip() else None
+            totals = metrics(s, names) if rows else {}
             items = [dict(id=r.id, name=r.name, version=r.version, authorized=r.authorized,
                           allowed=allowed(config, r.name), enabled=r.enabled, rule_ids=r.rule_ids,
                           **totals.get(r.name.lower(), EMPTY))
-                     for r in s.scalars(select(Repository).order_by(func.lower(Repository.name)))]
+                     for r in rows]
             rules = [dict(id=r.id, title=r.title, enabled=r.enabled)
                      for r in s.scalars(select(Rule).order_by(Rule.id))]
-            return dict(items=items, rules=rules, synced_at=state.synced_at, error=state.error)
+            return dict(items=items, rules=rules, synced_at=state.synced_at, error=state.error,
+                        total=total, page=page or 1, count=count, active=enabled)
 
     @api.post("/repositories/sync")
     def sync():

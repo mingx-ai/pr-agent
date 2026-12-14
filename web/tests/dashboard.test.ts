@@ -7,6 +7,10 @@ test('目标分支改变但 SHA 未变时，旧轮不能重试',()=>{
   assert.equal(model.canRetry(current,{id:7,head:'abc',status:'failed'}),false)
   assert.equal(model.canRetry(current,{id:8,head:'abc',status:'failed'}),true)
   assert.equal(model.canRetry(current,{id:8,head:'abc',status:'completed'}),false)
+  const partial={id:8,head:'abc',status:'partial' as const,incomplete_files:['large.py']}
+  assert.equal(model.canRetry(current,partial),true)
+  assert.equal(model.canRetry(current,{...partial,incomplete_files:[]}),false)
+  assert.equal(model.canRetry(current,{...partial,id:7}),false)
   assert.equal(model.canRetry({...current,state:'closed'},{id:8,head:'abc',status:'failed'}),false)
 })
 

@@ -217,3 +217,55 @@ def test_retarget_prevents_comment_and_summary(github):
     with pytest.raises(RuntimeError):
         api.summary("原目标分支的结论", head=HEAD)
     assert all(r.method == "GET" for r in calls)
+
+
+def test_deep_sources_use_commit_tree_and_blob_ids(github):
+    import base64
+    api, responses, calls = github
+    blob = "c" * 40
+    entry = dict(path="lib.py", type="blob", mode="100644", size=5, sha=blob)
+    responses.extend([dict(sha=HEAD, tree={"sha": OLD}), dict(sha=OLD, tree=[entry], truncated=False),
+                      dict(sha=blob, encoding="base64", size=5, content=base64.b64encode(b"hello").decode())])
+    assert api.code_tree(HEAD) == [entry]
+    assert api.code_blob(blob) == "hello"
+    assert [r.url.path.removeprefix("/repos/org/demo/git/") for r in calls] == [
+        "commits/" + HEAD, "trees/" + OLD, "blobs/" + blob]
+    assert calls[1].url.params["recursive"] == "1"
+
+
+@pytest.mark.parametrize("bad", ["../main", "main", "f" * 39, "/refs/heads/main"])
+def test_deep_sources_reject_non_object_ids(github, bad):
+    api, responses, calls = github
+    for get in (api.code_tree, api.code_blob):
+        with pytest.raises(ValueError):
+            get(bad)
+    assert not calls
+
+
+@pytest.mark.parametrize("bad", [
+    [dict(sha=OLD, tree={"sha": OLD})], [dict(sha=HEAD, tree={"sha": "../main"})],
+    [dict(sha=HEAD, tree={"sha": OLD}), dict(sha=HEAD, truncated=False, tree=[])],
+    [dict(sha=HEAD, tree={"sha": OLD}), dict(sha=OLD, truncated=True, tree=[])],
+])
+def test_inconsistent_or_truncated_tree_is_not_complete(github, bad):
+    api, responses, _ = github
+    responses.extend(bad)
+    with pytest.raises(ValueError):
+        api.code_tree(HEAD)
+
+
+@pytest.mark.parametrize("override", [dict(sha=OLD), dict(encoding="raw"), dict(size=4), dict(content="!@#$"),
+                                      dict(content="YWIA"), dict(content="/v7+")])
+def test_rejects_unverified_blob_or_binary(github, override):
+    api, responses, _ = github
+    responses.append(dict(dict(sha=HEAD, encoding="base64", size=3, content="YWJj"), **override))
+    assert api.code_blob(HEAD) is None
+
+
+def test_publish_uses_verified_deleted_line_side(github):
+    api, responses, calls = github
+    marker = f"<!-- mr-agent:{HEAD}:9 -->"
+    responses.extend([[], PR, {"id": 39}, [dict(user=BOT, body=marker, id=1)]])
+    api.publish(HEAD, [dict(ISSUE, side="LEFT")])
+    line, = json.loads(calls[2].content)["comments"]
+    assert (line["side"], line["line"]) == ("LEFT", 7)

@@ -7,7 +7,7 @@ import {ArrowRight, ArrowsClockwise, ListChecks, BookBookmark, CircleDashed, Gea
 import {options, stamp} from './format'
 import type {RefTable} from 'antd/es/table/interface'
 import {Overview, type Filter} from './Overview'
-import {levels,stages,states,statuses,types,type Dashboard,type PullRow} from './model'
+import {issueLocation,levels,stages,states,statuses,types,type Dashboard,type PullRow} from './model'
 import {useIssueLocations} from './useIssueLocations'
 import './style.css'
 import {AgentStatus} from './AgentStatus'
@@ -180,7 +180,7 @@ function App() {
         {/* 标题定位问题，来源列则定位对应 PR，避免整行点击劫持不同入口。 */}
         {page==='issues'&&<Table rowKey="id" scroll={{x:830}} pagination={pagination} loading={busy} dataSource={issues} columns={[
           {title:'等级',width:92,render:(_,i)=><span className={'pill '+i.severity}>{levels[i.severity]}</span>},
-          {title:'问题与位置',render:(_,i)=><div><button className="text-button" onClick={()=>setIssue(i.id)}>{i.title}</button><small>{i.path?i.path+':'+i.line:locations[i.id]?locations[i.id].path+':'+locations[i.id].line:''}</small></div>},
+          {title:'问题与位置',render:(_,i)=><div><button className="text-button" onClick={()=>setIssue(i.id)}>{i.title}</button><small>{issueLocation(i.path?i:locations[i.id])}</small></div>},
           {title:'来源 PR',width:'22%',render:(_,i)=><button className="link" onClick={()=>setPR(i.pr_id)}>{i.repo} #{i.number}</button>},
           {title:'类型',width:98,render:(_,i)=>types[i.type]},
           {title:'对话',width:88,render:(_,i)=>i.thread_resolved?'已解决':'未解决'},
