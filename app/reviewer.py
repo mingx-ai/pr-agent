@@ -8,7 +8,7 @@ import httpx
 from .review.agent import ReviewAgent
 from .review.batching import plan_batches
 from .review.diff import relocate
-from .review.model import ReplyError, TRUNCATED, _completion, check_model, parse_response, validate_base_url
+from .review.model import InvalidContent, ReplyError, TRUNCATED, _completion, check_model, parse_response, validate_base_url
 from .review.prompts import DEEP_PROMPT, PROMPT, with_rules
 from .review.validation import _anchor, _validate
 
@@ -67,6 +67,8 @@ def _review_batch(content, rules, config, usage, lines, evidence, label, scope, 
                         incomplete_files=sorted(incomplete_files), needs_context=list(dict.fromkeys(needed)))
         except ReplyError as exc:
             reason = str(exc)
+            if attempt and isinstance(exc, InvalidContent):
+                raise
         except httpx.HTTPStatusError as exc:
             raise BatchError(f"{label}模型服务返回 HTTP {exc.response.status_code}") from None
         except httpx.TimeoutException:
@@ -99,6 +101,7 @@ def review(files: list[dict], previous: list[dict], delta: list[dict] | None, *,
 
     agent = ReviewAgent(context, _completion, config, budget, account, rules) if context else None
     scope_keys = {}
+    failed_in_row = 0
     for completed, batch in enumerate(batches):
         lines, evidence, proof_paths = batch.lines, batch.evidence, batch.proof_paths
         if progress:
@@ -117,12 +120,28 @@ def review(files: list[dict], previous: list[dict], delta: list[dict] | None, *,
             result = checkpoint(completed, fingerprint)
         if result is None:
             label = f"第 {completed + 1}/{len(batches)} 批"
-            result = _review_batch(content, rules, config, account, lines, evidence, label, scope, proof_paths,
-                                   budget, context.check if context else None)
+            try:
+                result = _review_batch(content, rules, config, account, lines, evidence, label, scope, proof_paths,
+                                       budget, context.check if context else None)
+            except InvalidContent as exc:
+                # 只隔离两次都没拿到可用正文的批次。配置、网络和协议错误仍走失败重试。
+                # 连续两批失败时停止继续计费。没有一批可用时不能发布空的审查结论。
+                failed_in_row += 1
+                reason = f"{label}重试 1 次后仍失败：{exc}"
+                if failed_in_row == completed + 1 and (len(batches) == 1 or failed_in_row == 2):
+                    raise BatchError(reason) from None
+                incomplete.update(lines)
+                summaries.append(reason)
+                if failed_in_row == 2:
+                    for pending in batches[completed + 1:]:
+                        incomplete.update(pending.lines)
+                    break
+                continue
             if agent:
                 agent.run(batch, result, scope, deep_progress)
             if checkpoint and not result["partial"]:
                 checkpoint(completed, fingerprint, result)
+        failed_in_row = 0
         issues.extend(result["issues"])
         checks.extend(result["checks"])
         summaries.append(result["summary"])

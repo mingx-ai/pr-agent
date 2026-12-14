@@ -13,7 +13,7 @@ P3 低危（low）：有具体维护成本的代码质量、文档和规范问�
 
 按实际影响定级，类别独立选择安全（security）、缺陷（bug）、性能（performance）或代码质量（quality）。
 每项描述写明具体触发条件、实际行为、预期行为及影响，建议给出可执行的修复。上下文不足时不猜测，不为凑数编造问题。
-仅返回以下 JSON 对象：
+仅返回一个完整 JSON 对象。字符串里的双引号、反斜杠和换行必须按 JSON 转义。每项描述和建议各用一两句话，不重复粘贴代码。
 {"summary":"简短概述","issues":[{"path":"文件名","line":正整数,"snippet":"原文单行",
 "title":"标题","description":"触发条件和影响","suggestion":"修复建议","rule":"稳定的规则名",
 "severity":"critical|high|medium|low","type":"security|bug|performance|quality"}],

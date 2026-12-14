@@ -110,6 +110,10 @@ class ReplyError(ValueError):
     """可重试的回复格式错误。只允许使用固定文本，不能拼接上游响应。"""
 
 
+class InvalidContent(ReplyError):
+    """正常结束的模型正文无法解析，重试后仍失败时可单独补审该批。"""
+
+
 def parse_response(body, usage):
     if not isinstance(body, dict):
         raise ReplyError("模型接口响应不是 JSON 对象")
@@ -135,7 +139,14 @@ def parse_response(body, usage):
     message = choice.get("message")
     if not isinstance(message, dict) or not isinstance(message.get("content"), str):
         raise ReplyError("缺少有效的 message.content")
+    content = message["content"].strip()
+    # 部分兼容服务会为整个 JSON 添加 Markdown 围栏。只去掉完整外壳，不截取、
+    # 拼补或猜测残缺的对象，解包后仍执行同一套协议、证据和坐标检查。
+    if content.startswith("```"):
+        start, _, rest = content.partition("\n")
+        if start.strip().lower() in ("```", "```json") and rest.endswith("\n```"):
+            content = rest[:-4]
     try:
-        return json.loads(message["content"]), tokens
+        return json.loads(content), tokens
     except (ValueError, RecursionError):
-        raise ReplyError("message.content 不是有效 JSON") from None
+        raise InvalidContent("message.content 不是有效 JSON") from None

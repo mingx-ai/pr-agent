@@ -332,6 +332,16 @@ def test_reply_errors_preserve_usage_without_leaking_response(monkeypatch, body,
     assert counts == [17] and "untrusted" not in str(error.value)
 
 
+@pytest.mark.parametrize("content", ['```json\n{"ok": true}\n```', ' ```\n{"ok":true}\n``` '])
+def test_only_unwrap_a_single_fenced_reply(content):
+    def parse(raw):
+        return reviewer.parse_response({"choices": [{"message": {"content": raw}}]}, None)[0]
+    assert parse(content) == {"ok": True}
+    for invalid in ("text " + content, content + " text", content + content, content.replace("true", "tru")):
+        with pytest.raises(reviewer.ReplyError):
+            parse(invalid)
+
+
 def test_invalid_storage_text_is_not_checkpointed():
     # JSON 能表示 NUL 和孤立代理码，PostgreSQL 文本字段不能保存它们。
     reply = dict(issues=[dict(ISSUE, title="x\0"), ISSUE], checks=[dict(FIX, reason="\ud800")], summary="ok")
