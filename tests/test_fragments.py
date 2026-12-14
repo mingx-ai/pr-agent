@@ -141,6 +141,33 @@ def test_same_head_supplement_only_missing_fragments_once(client, sent, push):
     assert client.post("/api/runs/2/supplement", auth=AUTH).status_code == 409
 
 
+def test_unavailable_deep_review_does_not_starve_unseen_lines(client, sent, monkeypatch):
+    from test_flow import AUTH
+    monkeypatch.setattr(reviewer, "MAX_BATCHES", 1)
+    paths, count = ("auth.py", "payment.py"), 2100
+    files = [dict(added(count), filename=path) for path in paths]
+    git = FakeGitHub()
+    git.files = lambda: files
+    git.code_tree = lambda head: []  # 两个文件均触发深审，但无法取得跨文件证据。
+    assert post(client).json()["status"] == "queued"
+    expected = {(path, n) for path in paths for n in range(1, count+1)}
+    seen = set()
+    for ident in range(1, 9):
+        if ident > 1:
+            assert client.post(f"/api/runs/{ident-1}/supplement", auth=AUTH).status_code == 202
+        sent.clear()
+        pipeline.process(client.db, ident, git)
+        with client.db() as s:
+            assert s.get(Run, ident).status == "partial"
+        batch, = sent
+        lines = {(item["path"], n) for item in batch for n in item["reportable"]}
+        assert lines - seen, f"第 {ident} 轮未覆盖任何新行"
+        seen.update(lines)
+        if seen == expected:
+            break
+    assert seen == expected
+
+
 def test_changed_head_or_revoked_access_prevents_supplement(push, client):
     from app.repositories import Repository
     from test_flow import AUTH
@@ -185,3 +212,40 @@ def test_incremental_guard_context_is_reviewed_before_remaining_large_file_slice
             break
         previous = result["fragments"]
     assert seen == set(range(1, count+1)) and not result["partial"]
+
+
+def test_large_removed_context_fits_with_first_slice(sent):
+    removed = [f"login({i})" for i in range(1200)]
+    patch = "@@ -1,1201 +1 @@\n" + "\n".join("-" + row for row in removed) + "\n call(0)"
+    change = dict(filename="sample.py", patch=patch)
+    result = reviewer.review([added(2000)], [], [change])
+    items = [item for batch in sent for item in batch]
+    assert items[0].get("removed_since") == removed
+    assert [n for item in items for n in item["reportable"]] == list(range(1, 2001))
+    assert not result["partial"]
+
+
+def test_unverified_history_does_not_starve_next_file(monkeypatch):
+    from app.review.context import CodeContext
+    monkeypatch.setattr(reviewer, "MAX_BATCHES", 1)
+    files = [added(800), dict(added(800), filename="other.py")]
+    change = dict(filename="sample.py", patch="@@ -1,2 +1 @@\n-login()\n call(0)")
+    old = dict(id=1, path="sample.py", line=1, snippet="login()", title="登录", description="重复调用")
+    git = FakeGitHub()
+    git.code_tree = lambda head: []
+    sent = []
+
+    def answer(content, *args, **kwargs):
+        item, = json.loads(content)
+        sent.append(item["path"])
+        checks = [dict(id=1, verdict="open", reason="待核实")] if item["previous"] else []
+        return dict(issues=[], checks=checks, summary="ok"), 0
+
+    monkeypatch.setattr(reviewer, "_ask", answer)
+    covered = {}
+    for _ in range(2):
+        result = reviewer.review(files, [old], files, history_delta=[change], covered=covered,
+                                 context=CodeContext(git, "head", files))
+        assert result["partial"]
+        covered = result["fragments"]
+    assert sent == ["sample.py", "other.py"]

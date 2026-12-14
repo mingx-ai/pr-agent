@@ -82,13 +82,13 @@ def _review_batch(content, rules, config, usage, lines, evidence, label, scope, 
 
 def review(files: list[dict], previous: list[dict], delta: list[dict] | None, *,
            rules=(), progress=None, config=None, usage=None, checkpoint=None, history_delta=None,
-           covered=None, budget=None, context=None, deep_progress=None) -> dict:
+           covered=None, budget=None, context=None, deep_progress=None, originals=None) -> dict:
     """首次审查使用 PR，增量审查遇到纯删除时回看该文件的 PR 差异。"""
     identity = [(config or {}).get(k, os.getenv("AI_" + k.upper())) for k in ("base_url", "model")]
     policy = sha256(json.dumps([PROMPT, DEEP_PROMPT if context else None, rules, identity],
                                sort_keys=True).encode()).hexdigest()
     batches, scope, incomplete, fragments = plan_batches(
-        files, previous, delta, history_delta, MAX_CHARS, MAX_BATCHES, covered or {}, policy)
+        files, previous, delta, history_delta, MAX_CHARS, MAX_BATCHES, covered or {}, policy, originals)
     issues, checks, summaries = [], [], []
     tokens = 0
 
@@ -149,6 +149,9 @@ def review(files: list[dict], previous: list[dict], delta: list[dict] | None, *,
         for path, keys in batch.fragments.items():
             if path not in result["incomplete_files"]:
                 fragments[path]["parts"].update(keys)
+            elif "deferred" in fragments[path]:
+                # 初审已收到结果，深审或校验仍有缺口。只调整顺序，不能计入成功覆盖。
+                fragments[path]["deferred"].extend(sorted(keys))
     if checks:
         counts = [sum(c["verdict"] == value for c in checks) for value in ("fixed", "open", "unknown")]
         summaries.insert(0, "历史复核 · 已修复 {} · 仍存在 {} · 待核实 {}".format(*counts))
@@ -157,5 +160,6 @@ def review(files: list[dict], previous: list[dict], delta: list[dict] | None, *,
                   partial=bool(incomplete), incomplete_files=sorted(incomplete), tokens=tokens)
     if incomplete:
         report["fragments"] = {path: dict(saved, parts=sorted(saved["parts"]))
-                               for path, saved in fragments.items() if path in incomplete and saved["parts"]}
+                               for path, saved in fragments.items()
+                               if path in incomplete and (saved["parts"] or saved.get("deferred"))}
     return report

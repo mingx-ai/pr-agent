@@ -104,7 +104,7 @@ class ReviewCoverage(Base):
 
 
 class ReviewFragments(Base):
-    """仅保存补审文件和已校验分片的指纹及分片预留长度，不保存代码或模型回复。"""
+    """保存分片指纹、补审进度和重取删除证据的版本与坐标，不保存代码或模型回复。"""
     __tablename__ = "review_fragments"
     run_id = Column(ForeignKey("review_runs.id"), primary_key=True)
     completed = Column(JSON, nullable=False)

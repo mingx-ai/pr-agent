@@ -150,6 +150,25 @@ def _supplement(files, changes, missing):
     return list(targets.values()), count
 
 
+def _restore_comparisons(git, covered, delta, check):
+    # 上次推送撤回的代码可能已不在 PR 中。只对本次没有再修改的缺口取回原比较，
+    # 同一对提交共用一次请求。历史比较仅给审查器使用，不能再次迁移问题坐标。
+    targets = {f["filename"] for f in delta}
+    comparisons = {}
+    for path, saved in covered.items():
+        if "comparison" not in saved:
+            continue
+        source = saved["comparison"]
+        pair = source["base"], source["head"]
+        if pair not in comparisons:
+            check()
+            comparisons[pair] = {f["filename"]: f for f in git.compare(*pair) or []}
+        if path not in targets:
+            # 整个文件已撤回时仍需复核历史问题，但不允许新增行评。
+            delta.append(comparisons[pair].get(path, dict(filename=path)))
+    return comparisons
+
+
 def analyze(db, run, git, model, config=None):
     report(db, run.id, "fetching")
     with db() as s:
@@ -210,15 +229,36 @@ def analyze(db, run, git, model, config=None):
 
     # 正式审查器在发起每批请求前报告当前文件；测试替身只需提供审查结果。
     if model is None:
+        covered, originals = {}, {}
+        if fragments and delta is not None:
+            touched = {p for f in history_delta for p in (f["filename"], f.get("previous_filename"))}
+            covered = {p: saved for p, saved in fragments.completed.items() if p not in touched}
+            originals = _restore_comparisons(git, covered, delta, check)
         context = None
         if callable(getattr(git, "code_tree", None)):
             # 同时核对本轮推送前的路径，避免敏感文件改名后被当成普通源码。
-            context = CodeContext(git, run.head, files + (history_delta or []), check)
+            prior_files = [dict(filename=p, previous_filename=s["comparison"]["before"])
+                           for p, s in covered.items() if "comparison" in s]
+            context = CodeContext(git, run.head, files + (history_delta or []) + prior_files, check)
         result = reviewer.review(files, pending, delta, rules=rules, progress=batch, config=config,
                                  usage=usage, checkpoint=checkpoint, history_delta=history_delta,
-                                 covered=fragments.completed if fragments and supplementary else None,
+                                 covered=covered, originals=originals,
                                  budget=git.budget, context=context,
                                  deep_progress=lambda paths: report(db, run.id, "deepening", files=paths))
+        if result["partial"]:
+            missing = set(result["incomplete_files"])
+            for path in missing.intersection(covered):
+                if "comparison" in covered[path]:
+                    result["fragments"].setdefault(path, {})["comparison"] = covered[path]["comparison"]
+            for file in history_delta or []:
+                path = file["filename"]
+                if path not in missing:
+                    continue
+                before = file.get("previous_filename", path)
+                lines = {str(i["id"]): i["line"] for i in pending if i["path"] == before}
+                if lines or path != before or "\n-" in (file.get("patch") or ""):
+                    result["fragments"].setdefault(path, {})["comparison"] = dict(
+                        base=previous.head, head=run.head, before=before, lines=lines)
     else:
         result = model(files, pending, delta)
     report(db, run.id, "validating")
