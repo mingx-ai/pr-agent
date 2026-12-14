@@ -54,13 +54,17 @@ def _review_batch(content, rules, config, usage, lines, evidence, label, scope, 
                 summary = f"{label}重试成功（{reason}）\n" + summary
             if warnings:
                 summary = f"{label}过滤 {len(warnings)} 条不合规结果：" + "；".join(warnings[:3]) + "\n" + summary
-            needed = reply.get("needs_context", [])
-            if isinstance(needed, bool):
-                needed = list(lines) if needed else []
-            if not isinstance(needed, list) or any(not isinstance(p, str) or p not in lines for p in needed):
-                raise ReplyError("needs_context 必须指向本批文件")
+            # 可选的深审提示不影响已经验证的发现。无效路径也不能作为覆盖缺口传给
+            # Agent，否则一个错误提示就会让整批文件都触发源码查询。
+            hints = reply.get("needs_context", [])
+            if isinstance(hints, bool):
+                needed = list(lines) if hints else []
+            else:
+                needed = [p for p in hints if isinstance(p, str) and p in lines] if isinstance(hints, list) else []
+                if hints != needed:
+                    summary += f"\n{label}已忽略无效的 needs_context 提示。"
             return dict(issues=found, checks=checks, summary=summary, partial=bool(warnings),
-                        incomplete_files=sorted(incomplete_files), needs_context=needed)
+                        incomplete_files=sorted(incomplete_files), needs_context=list(dict.fromkeys(needed)))
         except ReplyError as exc:
             reason = str(exc)
         except httpx.HTTPStatusError as exc:

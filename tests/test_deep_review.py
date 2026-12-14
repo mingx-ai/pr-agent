@@ -88,6 +88,41 @@ def test_ordinary_changes_do_not_read_repository(service):
     assert result["summary"] == "初审完成" and not git.trees and len(calls) == 1
 
 
+@pytest.mark.parametrize("hint", [None, "outside.py", {"path": "outside.py"}, ["outside.py", [], {}, 1]])
+def test_invalid_context_hint_does_not_retry_or_read_other_files(service, hint):
+    git, calls, replies = service
+    file = dict(filename="label.py", patch="@@ -0,0 +1 @@\n+caption()")
+    issue = dict(ISSUE, path="label.py", snippet="caption()", severity="medium")
+    replies.extend([dict(BASE, issues=[issue], needs_context=hint)] * 2)
+    result = review(service, [file])
+    assert result["issues"] == [issue] and result["tokens"] == 11
+    assert len(calls) == 1 and not git.trees
+    assert "needs_context" in result["summary"] and "outside.py" not in json.dumps(result)
+
+
+def test_mixed_context_hints_keep_only_real_batch_targets(service):
+    git, calls, replies = service
+    file = dict(FILE, patch=FILE["patch"].replace("refund", "render"))
+    git.text = git.text.replace("refund", "render")
+    proof = dict(PROOF, quote="def render(total):", symbol="render")
+    replies.extend([dict(BASE, needs_context=["outside.py", PATH, {}, PATH]), READ,
+                    dict(FINISH, evidence=[proof])])
+    result = review(service, [file, dict(filename="label.py", patch="@@ -0,0 +1 @@\n+caption()")])
+    assert len(calls) == 3 and result["tokens"] == 33 and not result["partial"]
+    assert json.loads(calls[1][1]["content"])["focus"] == [PATH]
+    assert "outside.py" not in json.dumps([calls, result])
+
+
+def test_bad_hint_still_allows_risk_trigger_and_keeps_real_coverage_gap(service):
+    _, calls, replies = service
+    replies.extend([dict(BASE, issues=[ISSUE, dict(ISSUE, line=False)], needs_context=["outside.py"]),
+                    READ, FINISH])
+    result = review(service)
+    assert len(calls) == 3 and result["issues"] == [ISSUE]
+    assert result["partial"] and result["incomplete_files"] == [PATH]
+    assert "ledger.py:1" in result["summary"] and "outside.py" not in result["summary"]
+
+
 def test_agent_keeps_team_rules_in_the_trusted_prompt_across_turns(service):
     _, calls, replies = service
     replies.extend([BASE, SEARCH, FINISH])

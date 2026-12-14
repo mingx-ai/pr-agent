@@ -18,8 +18,9 @@ P3 低危（low）：有具体维护成本的代码质量、文档和规范问�
 "title":"标题","description":"触发条件和影响","suggestion":"修复建议","rule":"稳定的规则名",
 "severity":"critical|high|medium|low","type":"security|bug|performance|quality"}],
 "checks":[{"id":整数,"verdict":"fixed|open|unknown","reason":"依据","evidence":"改动原文单行"}],
-"needs_context":["证据不足、需要查看调用方或实现的本批文件路径"]}
-仅在缺少具体上下文会影响缺陷判断时填写 needs_context，其他情况返回空数组。
+"needs_context":[]}
+仅在缺少上下文会影响缺陷判断时，在 needs_context 数组中逐字复制本批待核实变更的 path。
+不要填写希望查阅的依赖文件、行号或原因。其他情况返回空数组。
 patch 中 +[42] code 表示新侧第 42 行，line 填 42，snippet 逐字复制 code 整行，不带 +[42] 前缀。
 新增行只报告同一文件 reportable 中有编号的行。-[42] code 表示基线第 42 行，
 仅当 deleted 包含 42 时可报告因删除该行引入的问题，须在问题中加 "side":"LEFT"，line 仍填 42。
