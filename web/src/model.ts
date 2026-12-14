@@ -26,7 +26,7 @@ export type PullRow = PR & {
 export type Run = {
   id:number; pr_id:number; head:string; status:keyof typeof stages; created_at:string
   finished_at:string|null; summary?:string; error?:string; duration:number|null
-  mode:'full'|'incremental'; tokens:number; files?:string[]
+  mode:'full'|'incremental'; tokens:number; files?:string[]; incomplete_files?:string[]|null
 }
 // 问题跨审查轮次保留，定位信息可能因新提交而变化。
 // thread_resolved 是 GitHub 对话标志，status 是独立的处理决定。

@@ -5,7 +5,7 @@ from typing import Literal
 from fastapi import HTTPException, Query, Request
 from sqlalchemy import String, cast, func, literal, or_, select
 
-from .db import Comment, Event, Issue, Pull, Run, now
+from .db import Comment, Event, Issue, Pull, ReviewCoverage, Run, now
 from .issue_code import require_public
 from .run_state import current_run_id, current_runs
 
@@ -170,8 +170,9 @@ def register_dashboard(api, db, demo):
             issues = _issues(readonly).add_columns(comments.scalar_subquery().label("comment_count"))
             columns = [Run.id, Run.pr_id, Run.head, Run.status, Run.created_at, Run.finished_at,
                        Run.duration, Run.mode, Run.tokens]
-            if not readonly:
-                columns.extend([Run.summary, Run.error, Run.files])
             runs = select(*columns).where(Run.pr_id == pr_id).order_by(Run.id.desc())
+            if not readonly:
+                runs = runs.outerjoin(ReviewCoverage, ReviewCoverage.run_id == Run.id).add_columns(
+                    Run.summary, Run.error, Run.files, ReviewCoverage.incomplete_files)
             return dict(pr=info, runs=[dict(r) for r in s.execute(runs).mappings()],
                         issues=[dict(i) for i in s.execute(issues.where(Issue.pr_id == pr_id)).mappings()])

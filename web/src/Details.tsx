@@ -97,6 +97,8 @@ export function PullDetail({data,id,close,open,reload}:Shared & {open:(id:number
     <p>{r.summary}</p>
     <RuleSnapshot id={r.id}/>
     {r.error&&<p className="error">{r.error}</p>}
+    {!!r.incomplete_files?.length&&<details><summary>未完整覆盖 {r.incomplete_files.length} 个文件</summary>
+      <pre>{r.incomplete_files.join('\n')}</pre></details>}
     {!!r.files?.length&&<details><summary>涉及 {r.files.length} 个文件</summary><pre>{r.files.join('\n')}</pre></details>}
     {!data.readonly && !data.demo && canRetry(pr,r) &&
       <Button loading={busy===r.id} disabled={busy!==undefined} onClick={()=>retry(r.id)}>重试审查</Button>}

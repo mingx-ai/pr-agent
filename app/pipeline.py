@@ -7,7 +7,7 @@ from sqlalchemy import Text, cast, delete, exists, select, text, update
 from . import reviewer
 from .activity import Activity, report
 from .rules import active_rules
-from .db import Comment, Issue, Pull, ReviewBatch, Run, change, fields, now
+from .db import Comment, Issue, Pull, ReviewBatch, ReviewCoverage, Run, change, fields, now
 from .github import GitHub, Superseded
 from .run_state import ReviewTarget, current_run_id
 from .settings import allowed, stored
@@ -115,6 +115,27 @@ def reconcile(s, run, result, delta, versions):
     if conflicts:
         run.partial = True
         run.summary = f"审查期间有 {len(conflicts)} 条历史问题发生更新，保留最新处理结果。\n" + run.summary
+    if run.partial and "incomplete_files" in result:
+        # 与问题、坐标和发布清单一起提交。没有可靠的文件记录时，下一轮不能猜测覆盖范围。
+        missing = set(result["incomplete_files"])
+        missing.update(i.path for i in existing if i.id in conflicts)
+        if missing:
+            s.add(ReviewCoverage(run_id=run.id, incomplete_files=sorted(missing)))
+            run.summary = f"本轮有 {len(missing)} 个文件未完整覆盖。\n" + run.summary
+
+
+def _supplement(files, changes, missing):
+    # 先处理本次推送。上轮未覆盖的文件即使再次修改，也要用完整 PR 补丁替换增量，
+    # 否则上轮漏掉、这次没改的行仍会被跳过。完全撤回的文件只保留真实增量供复核。
+    targets = {f["filename"]: f for f in changes}
+    count = 0
+    for file in files:
+        path = file["filename"]
+        before = targets.get(path, {}).get("previous_filename", path)
+        if path in missing or before in missing:
+            targets[path] = file
+            count += 1
+    return list(targets.values()), count
 
 
 def analyze(db, run, git, model, config=None):
@@ -133,6 +154,7 @@ def analyze(db, run, git, model, config=None):
         # 规则变化时重新覆盖整个 PR。旧版任务没有快照，按仅使用内置规范处理。
         prior = s.get(Activity, previous.id) if previous else None
         changed = rules != (prior.rules if prior else [])
+        coverage = s.get(ReviewCoverage, previous.id) if previous and previous.status == "partial" else None
         # 已处理问题不送入模型，但新发现也可能匹配它们，需保留版本以防重开刚确认的修复。
         versions = dict(s.execute(select(Issue.id, Issue.updated_at).filter_by(pr_id=run.pr_id)).all())
         pending = [fields(i) for i in s.scalars(select(Issue).filter_by(pr_id=run.pr_id)
@@ -140,11 +162,16 @@ def analyze(db, run, git, model, config=None):
     # 完整 PR 用来校验行评坐标，即使增量审查也需要读取。
     # 增量差异中撤销的改动不一定还能在 PR 页面定位。
     files = git.files()
-    # 上轮只覆盖部分文件时仍需全量，但历史坐标已经迁移，复核应使用两次提交间的真实差异。
-    history_delta = None
-    if previous and previous.head != run.head:
-        history_delta = git.compare(previous.head, run.head)
-    delta = history_delta if previous and previous.status == "completed" and not (force_full or changed) else None
+    # 单独保留真实增量用于复核和行号迁移，补审不能把 PR 基线的偏移再次套用到历史问题上。
+    history_delta = delta = None
+    supplementary = 0
+    if previous:
+        history_delta = git.compare(previous.head, run.head) if previous.head != run.head else []
+        if not (force_full or changed) and history_delta is not None:
+            if previous.status == "completed":
+                delta = history_delta
+            elif coverage and coverage.incomplete_files:
+                delta, supplementary = _supplement(files, history_delta, set(coverage.incomplete_files))
 
     def batch(completed, total, paths):
         # Webhook 可在上一批等待模型时到达，不再为过期提交发起下一次请求。
@@ -186,6 +213,8 @@ def analyze(db, run, git, model, config=None):
         # 领取时的历史消耗加本次总量。覆盖批次累加值，避免成功路径重复计数。
         row.tokens = run.tokens + result["tokens"]
         reconcile(s, row, result, history_delta, versions)
+        if supplementary:
+            row.summary = f"根据上轮覆盖记录，本轮计划补审 {supplementary} 个文件。\n" + row.summary
         # 完整结果与断点清理同事务提交，发布失败时沿用原有发布重试逻辑。
         s.execute(delete(ReviewBatch).filter_by(run_id=run.id))
     return True

@@ -5,7 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import dashboard
-from app.db import CHINA, Comment, Event, Issue, Pull, Run, connect
+from app.db import CHINA, Comment, Event, Issue, Pull, ReviewCoverage, Run, connect
 from app.main import create_app
 
 URL = "/api/dashboard/view"
@@ -88,6 +88,9 @@ def test_filters_match_current_pr_and_issue_drilldown(portal):
 
 
 def test_guest_search_and_detail_do_not_disclose_hidden_fields(portal):
+    with portal.db.begin() as s:
+        s.get(Run, 14).status = "partial"
+        s.add(ReviewCoverage(run_id=14, incomplete_files=["private-gap.py"]))
     for params in ({"tab": "issues"}, {"tab": "events"}):
         page = portal.get(URL, params=params)
         assert page.status_code == 200 and "private" not in page.text
@@ -96,10 +99,12 @@ def test_guest_search_and_detail_do_not_disclose_hidden_fields(portal):
     assert portal.get(URL, params=private).json()["total"] == 0
     guest = portal.get("/api/pulls/14")
     assert guest.status_code == 200 and "private" not in guest.text
+    assert all("incomplete_files" not in run for run in guest.json()["runs"])
     assert guest.json()["pr"]["current_run_id"] == 14
     detail = portal.get("/api/pulls/14", auth=AUTH).json()
     assert [r["id"] for r in detail["runs"]] == [15, 14]
     assert detail["runs"][1]["summary"] == "private-result"
+    assert detail["runs"][1]["incomplete_files"] == ["private-gap.py"]
     assert detail["issues"][0]["comment_count"] == 1
     assert "private-body" not in str(detail)
     assert portal.get("/api/pulls/99").status_code == 404

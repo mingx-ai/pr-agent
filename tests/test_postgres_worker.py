@@ -75,6 +75,30 @@ def test_concurrent_webhook_and_dashboard(api):
     assert issues["total"] == 1 and issues["issues"][0]["path"] == "search.py"
 
 
+def test_partial_coverage_survives_new_worker_session(api, monkeypatch):
+    git = FakeGitHub()
+    files = [dict(filename=path, patch="@@ -0,0 +1 @@\n+pass") for path in ("a.py", "b.py")]
+    git.files = lambda: files
+    git.compare = lambda *_: []
+    calls = []
+
+    def completion(messages, *args):
+        calls.append([f["path"] for f in json.loads(messages[1]["content"])])
+        issues = [{"path": "b.py"}] if git.head == "a" else []
+        reply = json.dumps(dict(issues=issues, checks=[], summary="ok"))
+        return dict(choices=[dict(message=dict(content=reply))])
+
+    monkeypatch.setattr(reviewer, "_completion", completion)
+    for ident, head in enumerate("ab", 1):
+        git.head = head
+        post(api, head, "synchronize", head)
+        pipeline.process(api.db, ident, git)
+    runs = api.get("/api/pulls/1", auth=AUTH).json()["runs"]
+    assert calls == [["a.py", "b.py"], ["b.py"]]
+    assert runs[1]["incomplete_files"] == ["b.py"]
+    assert runs[0]["mode"] == "incremental" and runs[0]["status"] == "completed"
+
+
 def test_concurrent_manual_decisions_preserve_one_history_entry(api):
     post(api)
     pipeline.process(api.db, 1, FakeGitHub(), model)

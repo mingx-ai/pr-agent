@@ -55,7 +55,7 @@ def test_full_review(model):
     # 完整校验工作流使用的结果形状，避免漏掉计费或覆盖信息。
     model[0]["issues"] = [ISSUE]
     assert reviewer.review([FILE], [], None) == {
-        "issues": [ISSUE], "checks": [], "tokens": 42, "partial": False, "summary": "完成"}
+        "issues": [ISSUE], "checks": [], "tokens": 42, "partial": False, "incomplete_files": [], "summary": "完成"}
 
 
 @pytest.mark.parametrize("change", [
