@@ -5,24 +5,28 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.security import HTTPBasic
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 
 from . import sessions
-from .db import Comment, Event, History, Issue, Pull, Run, change, connect, fields, now
+from .dashboard import register_dashboard
+from .db import Comment, Event, History, Issue, Pull, Run, connect, fields, now
 from .hooks import receive
+from .issue_code import issue_code, require_public
 from .repositories import register_repositories, synchronize
 from .settings import allowed, register_settings, stored
 from .rules import register_rules
 from .activity import register_activity
+from .run_state import current_run_id
 
 
 # 明确列出允许匿名浏览的路由。以后增加的接口默认保留管理员认证。
 PUBLIC_READS = {"/api/dashboard", "/api/agent", "/api/repositories", "/api/rules",
-                "/api/runs/{run_id}/rules"}
+                "/api/runs/{run_id}/rules", "/api/issues/{issue_id}", "/api/issues/{issue_id}/code",
+                "/api/pulls/{pr_id}/issue-locations", "/api/dashboard/view", "/api/pulls/{pr_id}"}
 
 
 def visitor_row(row, index):
@@ -53,6 +57,7 @@ def visitor_row(row, index):
 class Decision(BaseModel):
     # 由请求模型限定后台可选状态，拼写错误会在进入数据库事务前被拒绝。
     status: Literal["open", "pending", "fixed", "accepted", "dismissed"]
+    updated_at: str
     reason: str = Field(default="", max_length=500)
 
 
@@ -143,7 +148,7 @@ def create_app(db=None, *, demo=False):
     api = APIRouter(prefix="/api", dependencies=[Depends(admin)])
 
     @api.get("/dashboard")
-    def dashboard(request: Request):
+    def dashboard(request: Request, compact: bool = False):
         # 返回历史轮次供前端按日期去重。内部字段与原始代码证据不下发。
         with db() as s:
             def rows(table, *exclude):
@@ -154,22 +159,69 @@ def create_app(db=None, *, demo=False):
                 if request.state.readonly:
                     return [visitor_row(r, i) for i, r in enumerate(s.scalars(q))]
                 return [fields(r, *exclude) for r in s.scalars(q)]
-            # 由服务端给出北京时间的日期，避免客户端时区改变今日的统计范围。
+            # 首页只需要数量和筛选字段。旧客户端仍可按原格式读取完整快照。
+            if compact:
+                counts = dict(s.execute(select(Comment.issue_id, func.count()).group_by(Comment.issue_id)).all())
+                columns = [Issue.id, Issue.pr_id, Issue.title, Issue.severity, Issue.type, Issue.status,
+                           Issue.thread_resolved, Issue.created_at, Issue.updated_at]
+                if not request.state.readonly:
+                    columns.extend([Issue.path, Issue.line])
+                defaults = {"path": "", "line": 0} if request.state.readonly else {}
+                issues = [dict(r, comment_count=counts.get(r["id"], 0), **defaults)
+                          for r in s.execute(select(*columns).order_by(Issue.id.desc())).mappings()]
+            else:
+                issues = rows(Issue, "snippet")
             return dict(demo=demo, readonly=request.state.readonly, authenticated=request.state.authenticated,
                         today=now()[:10], prs=rows(Pull, "installation", "source_time"),
-                        runs=rows(Run, "publish_ids"), issues=rows(Issue, "snippet"),
-                        comments=rows(Comment), history=rows(History), events=rows(Event))
+                        runs=rows(Run, "publish_ids"), issues=issues,
+                        comments=[] if compact else rows(Comment), history=[] if compact else rows(History),
+                        events=rows(Event))
+
+    @api.get("/pulls/{pr_id}/issue-locations")
+    def locations(pr_id: int, request: Request,
+                  ids: str | None = Query(None, pattern=r"^[1-9][0-9]{0,9}(,[1-9][0-9]{0,9}){0,99}$")):
+        # 每个仓库只校验一次，避免按列表中的每个问题请求 GitHub。
+        verified = require_public(db, pr_id) if request.state.readonly else None
+        with db() as s:
+            pr = verified[0] if verified else s.get(Pull, pr_id)
+            if not pr:
+                raise HTTPException(404)
+            q = select(Issue.id, Issue.path, Issue.line).join(Pull).where(
+                Pull.repo == pr.repo, Pull.installation == pr.installation)
+            if ids is not None:
+                q = q.where(Issue.id.in_([int(i) for i in ids.split(",")]))
+            return {row.id: dict(path=row.path, line=row.line) for row in s.execute(q)}
+
+    @api.get("/issues/{issue_id}")
+    def detail(issue_id: int, request: Request):
+        with db() as s:
+            issue = s.get(Issue, issue_id)
+            if not issue:
+                raise HTTPException(404)
+        if request.state.readonly:
+            require_public(db, issue.pr_id)
+        with db() as s:
+            return dict(issue=fields(issue, "snippet", "rule"),
+                        comments=[fields(c) for c in s.scalars(select(Comment).filter_by(issue_id=issue_id))],
+                        history=[fields(h) for h in s.scalars(select(History).filter_by(issue_id=issue_id))])
+
+    @api.get("/issues/{issue_id}/code")
+    def code(issue_id: int, request: Request):
+        return issue_code(db, issue_id, demo, request.state.readonly)
 
     @api.post("/issues/{issue_id}/status")
     def decide(issue_id: int, decision: Decision):
         with db.begin() as s:
-            # 在支持行锁的数据库上，同一问题的人工操作与自动复核依次执行。
-            issue = s.get(Issue, issue_id, with_for_update=True)
-            if not issue:
-                raise HTTPException(404)
-            # 保留人工来源，即使管理员未填写理由，时间线也能区分自动判断。
-            change(s, issue, decision.status, "人工处理 · " + (decision.reason.strip() or "后台更新"))
-            return {"status": issue.status}
+            # 行锁无法识别另一个标签页提交的旧表单。校验与写入必须在同一条语句里完成。
+            changed = s.execute(update(Issue).filter_by(id=issue_id, updated_at=decision.updated_at)
+                                .values(status=decision.status, updated_at=now()))
+            if not changed.rowcount:
+                if not s.get(Issue, issue_id):
+                    raise HTTPException(404)
+                raise HTTPException(409, "问题已更新，请核对最新状态后重新提交")
+            s.add(History(issue_id=issue_id, status=decision.status,
+                          reason="人工处理 · " + (decision.reason.strip() or "后台更新")))
+            return {"status": decision.status}
 
     @api.post("/runs/{run_id}/retry")
     def retry(run_id: int):
@@ -179,9 +231,9 @@ def create_app(db=None, *, demo=False):
             run = s.get(Run, run_id, with_for_update=True)
             if not run:
                 raise HTTPException(404)
-            pr = s.get(Pull, run.pr_id)
+            pr = s.get(Pull, run.pr_id, with_for_update=True)
             # 任务仍存在但状态已变化时返回冲突，区别于找不到任务的 404。
-            if demo or run.status != "failed" or pr.head != run.head or pr.state != "open":
+            if demo or run.status != "failed" or pr.state != "open" or current_run_id(s, pr) != run.id:
                 raise HTTPException(409, "仅可重试当前开放 PR 的失败任务")
             # 复用原任务以保留已保存的分析结果，清空上一次执行的结束标记。
             run.status, run.error, run.finished_at = "queued", "", None
@@ -192,6 +244,7 @@ def create_app(db=None, *, demo=False):
     register_repositories(api, db, demo, read_settings)
     register_rules(api, db)
     register_activity(api, db, demo)
+    register_dashboard(api, db, demo)
     app.include_router(api)
     # 编译后的页面与接口同源，不需要把后台凭据放进前端构建产物。
     dist = Path(__file__).resolve().parents[1] / "web" / "dist"

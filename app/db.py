@@ -75,8 +75,15 @@ class Run(Base):
     # 分析和发布相隔一次事务提交。重试时复用同一组 issue ID。
     # 空值表示尚未保存分析结果，空列表表示分析完成且无需新增行评。
     publish_ids = Column(JSON, nullable=True)
-    # 未覆盖全部变更的轮次不能作为下一轮增量审查的基线。
+    # 部分完成的轮次还需要文件级记录，才能作为下一轮增量审查的基线。
     partial = Column(Boolean, default=False)
+
+
+class ReviewCoverage(Base):
+    """仅在部分完成时保存未覆盖路径。独立建表，旧轮次无记录时仍回退全量。"""
+    __tablename__ = "review_coverage"
+    run_id = Column(ForeignKey("review_runs.id"), primary_key=True)
+    incomplete_files = Column(JSON, nullable=False)
 
 
 class ReviewBatch(Base):

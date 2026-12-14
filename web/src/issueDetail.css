@@ -1,0 +1,85 @@
+.issue-drawer {
+  --border:#d1d9e0;
+  --secondary:#59636e;
+  --subtle:#f6f8fa;
+  --mono:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;
+}
+.issue-drawer .ant-drawer-body {color:#1f2328;padding:22px 24px 32px}
+.issue-drawer .link {color:#0969da;font-size:13px}
+.review-thread {border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.review-code {border-bottom:1px solid var(--border)}
+.file-bar,.file-bar button,.discussion-bar,.byline,.private-note,.issue-history summary {
+  display:flex;align-items:center;gap:9px
+}
+.file-bar {padding:0 12px;background:var(--subtle);justify-content:space-between}
+.file-bar button {min-height:44px;min-width:0}
+.file-bar svg,.copy-line {flex:none;color:var(--secondary)}
+.file-bar button:first-child {flex:1}
+.file-bar button[aria-expanded=false] svg:first-child {transform:rotate(-90deg)}
+.file-bar code {padding-block:8px;font:600 13px/1.5 var(--mono)}
+.file-bar span,.code-note,.saved-code>span {font-size:12px;color:var(--secondary)}
+.file-bar span {white-space:nowrap}
+.file-bar button:hover,.file-bar button:hover span,.file-bar button:hover svg {color:#0969da}
+.code-note,.saved-code {padding:12px 16px;border-top:1px solid var(--border)}
+.saved-code pre {padding:0;margin:6px 0 0;background:none;white-space:pre;overflow:auto;border-radius:0}
+.diff-scroll {overflow:auto;border-top:1px solid var(--border)}
+.diff-scroll table {width:100%;border-collapse:collapse;white-space:pre;tab-size:4}
+.diff-scroll table,.saved-code pre {font:13px/23px var(--mono)}
+.diff-scroll td {padding:0}
+.diff-scroll td:not(:last-child) {width:1%;user-select:none;color:var(--secondary);text-align:right;padding:0 10px;min-width:43px}
+.diff-scroll td:nth-child(3) {text-align:center;min-width:26px;padding:0 5px}
+.diff-scroll td:last-child {padding:0 14px 0 3px}
+.diff-scroll .add {background:#dafbe1}
+.diff-scroll .delete {background:#ffebe9}
+.diff-scroll .add td:nth-child(-n+2) {background:#aceebb;color:#116329}
+.diff-scroll .delete td:nth-child(-n+2) {background:#ffcecb;color:#82071e}
+.diff-scroll .target-line {background:#bff4ca}
+.diff-scroll .target-line td:nth-child(2) {background:#82e596;font-weight:700;color:#152f1a}
+.diff-scroll .target-line td:first-child {box-shadow:inset 3px 0 #1a7f37}
+.source-lines tr td:first-child,.source-lines tr td:nth-child(3) {display:none}
+.source-lines .target-line {background:#fff8c5}
+.source-lines .target-line td:nth-child(2) {background:#fae17d;box-shadow:inset 3px 0 #bf8700}
+.review-code .hljs-keyword,.review-code .hljs-operator,.review-code .hljs-tag {color:#cf222e}
+.review-code .hljs-string,.review-code .hljs-regexp {color:#0a3069}
+.review-code .hljs-literal,.review-code .hljs-number,.review-code .hljs-built_in,.review-code .hljs-attr {color:#0550ae}
+.review-code .hljs-title,.review-code .hljs-type {color:#6639ba}
+.review-code .hljs-comment {color:#57606a}
+.review-entry {padding:20px 24px 24px}
+.byline {flex-wrap:wrap;gap:7px;font-size:13px}
+.byline img,.reply-avatar {height:28px;width:28px;margin-right:3px}
+.byline time,.discussion-bar {color:var(--secondary);font-size:13px}
+.bot-label {font-size:12px;border:1px solid var(--border);border-radius:12px;padding:0 6px;color:var(--secondary)}
+.review-title {margin-top:16px;font-size:18px;line-height:1.6}
+.review-title .pill {vertical-align:2px;margin-right:9px;font-size:13px;padding:2px 8px}
+.title-divider {display:inline-block;border-left:1px solid var(--border);height:16px;vertical-align:-2px;margin:0 10px}
+.review-entry h3,.issue-action h3 {font-size:14px;margin:21px 0 6px}
+.issue-drawer .review-entry p {margin:0;line-height:1.85;font-size:14px;color:#343d48}
+.issue-drawer .review-entry p+p {margin-top:7px}
+.review-entry p code {padding:2px 5px;border-radius:5px;background:#eff2f5;font:13px/1.65 var(--mono)}
+.discussion-bar {padding:11px 24px;border-top:1px solid var(--border);background:var(--subtle)}
+.reply {border-top:1px solid var(--border)}
+.reply-avatar {display:grid;place-items:center;border-radius:50%;color:#0969da;background:#ddf4ff;font-weight:600}
+.issue-drawer .reply p,.private-note {margin-top:12px}
+.private-note {color:var(--secondary)}
+.issue-action {margin:24px 0}
+.issue-action h3 {margin-bottom:10px}
+.issue-action .row {margin-top:12px;justify-content:space-between}
+.issue-action .ant-select {width:145px}
+.issue-history {margin-top:20px;border-top:1px solid var(--border)}
+.issue-history summary {padding:16px 0;color:#343d48;font-weight:600}
+.issue-history summary::after {content:"";height:7px;width:7px;border:solid var(--secondary);border-width:0 1.5px 1.5px 0;transform:rotate(45deg)}
+.issue-history[open] summary::after {transform:rotate(225deg)}
+@media(max-width:600px) {
+  .issue-drawer .ant-drawer-body {padding:14px}
+  .issue-drawer .ant-drawer-header {padding:12px}
+  .issue-drawer .ant-drawer-title {font-size:14px}
+  .issue-drawer .ant-drawer-extra .row {gap:5px}
+  .review-entry {padding:16px}
+  .review-title {font-size:16px}
+  .discussion-bar {padding-inline:14px;gap:6px}
+  .file-bar {gap:4px;padding-inline:8px}
+  .file-bar button {gap:5px}
+  .file-bar button:first-child svg:nth-child(2) {display:none}
+  .copy-line {justify-content:center;min-width:38px}
+  .diff-scroll td:not(:last-child) {min-width:32px;padding-inline:6px}
+}

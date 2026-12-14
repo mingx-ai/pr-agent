@@ -2,7 +2,7 @@ import {apiFetch} from './session.ts'
 import {useEffect, useState} from 'react'
 import {Alert, Button, Empty, Form, Input, Modal, Popconfirm, Skeleton, Switch, Typography} from 'antd'
 import {ArrowsClockwise, PencilSimple, Plus, Trash} from '@phosphor-icons/react'
-import {stamp} from './Details'
+import {stamp} from './format'
 import {writeRule, type Rule, type RuleFields} from './ruleApi'
 import './rules.css'
 

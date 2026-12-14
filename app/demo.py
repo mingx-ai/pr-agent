@@ -25,6 +25,28 @@ examples = [
 ]
 
 
+# 最后一行是行评原文。演示模式直接使用本地片段，不请求 GitHub。
+CODE = {
+    "payment.py": ["def on_payment(event):", "    order = orders.get(event.order_id)",
+                   "    for item in order.items:", "        stock.deduct(item.sku, item.quantity)"],
+    "access.ts": ["export async function getMember(id: string) {", "  const user = await members.find(id)",
+                  "  if (!user) throw new Error('Not found')", "  return user.profile"],
+    "ProjectList.tsx": ["const [page, setPage] = useState(1)", "const [query, setQuery] = useState('')",
+                        "function onFilter(value: string) {", "  setQuery(value)"],
+    "search.py": ["def find_products(query):", "    name = query.get('name', '')",
+                  "    sql = 'SELECT * FROM products'", """    return db.execute(sql + f" WHERE name = '{name}'")"""],
+    "orders.py": ["def find_orders(ids):", "    result = []", "    for order_id in ids:",
+                  "        result.append(orders.get(order_id))"],
+    "session.ts": ["async function refresh(token: string) {", "  const session = await sessions.find(token)",
+                   "  if (!session) return null", "  return issueToken(session.userId)"],
+}
+
+
+def code_rows(path, line):
+    lines = CODE.get(path.removeprefix("src/"), [])
+    return [dict(old=None, new=n, kind="add", text=text) for n, text in enumerate(lines, line-len(lines)+1)]
+
+
 def seed(db):
     # 使用和正式看板一致的北京时间，避免跨日后今日指标全部为零。
     today = datetime.now(CHINA)
@@ -67,6 +89,7 @@ def seed(db):
                 # 较早的记录则演示已处理的历史问题。
                 status = "fixed" if day >= 3 or k == 4 else "pending" if k == 2 else "open"
                 issue = Issue(pr_id=pr.id, title=problem, path="src/"+path, line=42+n, severity=level, type=kind,
+                              snippet=CODE[path][-1].strip(), comment_id=2*n+1,
                               status=status, thread_resolved=status=="fixed" or k == 2, created_at=timestamp,
                               updated_at=timestamp, description=problem+"，需要覆盖异常路径。",
                               suggestion="补充边界检查，并添加相应回归测试。")

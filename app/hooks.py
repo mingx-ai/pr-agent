@@ -5,6 +5,7 @@ from datetime import datetime
 from sqlalchemy import select, text
 
 from .repositories import SyncState, lookup, permits
+from .run_state import ReviewTarget
 from .db import CHINA, Comment, Event, History, Issue, Pull, Run, now
 
 # 从草稿转为待审时，即使没有新提交也需要检查是否已有审查任务。
@@ -60,7 +61,7 @@ def receive(s, delivery, event, body):
 
 def update_pr(s, record, repo, body, auto):
     pr, action = body["pull_request"], body["action"]
-    # 关闭、转草稿和编辑标题都需要同步界面，但这些动作本身不触发审查。
+    # 关闭、转草稿及编辑也要同步元数据。
     if action not in TRIGGERS | {"closed", "converted_to_draft", "edited"}:
         return "ignored"
     # 晚到的消息不能让已关闭的 PR 恢复，也不能把新 SHA 覆盖成旧值。
@@ -68,6 +69,9 @@ def update_pr(s, record, repo, body, auto):
     # GitHub 时间戳使用统一的 UTC 格式，可以直接按时间字符串比较。
     if record and source_time and record.source_time > source_time:
         return "stale"
+    was_open = record and record.state == "open"
+    same_time = record and source_time == record.source_time
+    new_head = not record or record.head != pr["head"]["sha"]
     if not record:
         record = Pull(repo=repo, number=pr["number"])
         s.add(record)
@@ -82,19 +86,36 @@ def update_pr(s, record, repo, body, auto):
     # 合并后 GitHub 也会返回 closed，优先判断 merged 才能区分两种结局。
     record.state = ("merged" if pr.get("merged") else "closed" if pr["state"] == "closed"
                     else "draft" if pr.get("draft") else "open")
-    # 标题编辑沿用原结果。更改目标分支可能改变整个 PR 的差异。
-    retarget = action == "edited" and "base" in body.get("changes", {})
-    if not auto or record.state != "open" or (action not in TRIGGERS and not retarget):
-        return "synced"
-    # 先把新 PR 写入当前事务以获得数据库分配的 ID，暂不提交事务。
     s.flush()
+    base = pr.get("base", {}).get("ref", "")
+    target = s.get(ReviewTarget, record.id)
+    if target is None:
+        # 旧库从未记录目标分支，首次取得分支名时不能把历史结果当成同一目标的基线。
+        legacy = bool(base and s.scalar(select(Run.id).filter_by(pr_id=record.id).limit(1)))
+        target = ReviewTarget(pr_id=record.id, base_ref="", needs_full=legacy)
+        s.add(target)
+    # 秒级时间戳无法判定先后，交给 Worker 用远端当前版本校准。
+    target.conflicting = bool(same_time and (target.conflicting or new_head
+                                              or (base and target.base_ref and base != target.base_ref)))
+    if base and target.base_ref:
+        target.needs_full |= base != target.base_ref
+    elif action == "edited" and "base" in body.get("changes", {}):
+        target.needs_full = True
+    if base:
+        target.base_ref = base
+    # 编辑标题可能先于推送到达；若它已携带新提交，就不能等较旧的投递替它排队。
+    if not auto or record.state != "open" or not (new_head or target.needs_full or action in TRIGGERS):
+        return "synced"
     # delivery ID 只能去重原样重放。不同投递也可能指向同一个版本。
     prior = s.scalar(select(Run).filter_by(pr_id=record.id).order_by(Run.id.desc()))
     # 过期任务可能尚未完成审查，版本再次成为当前提交时允许重新排队。
-    if not retarget and prior and prior.head == record.head and prior.status != "stale":
+    # 重新开放时，正在执行的任务可能已经读到了草稿或关闭状态，不能依赖它完成。
+    if (not target.needs_full and prior and prior.head == record.head and prior.status != "stale"
+            and (was_open or prior.status != "running")):
         return "duplicate"
     # 任务随投递记录一起提交，事务回滚时不会留下孤立的待执行任务。
-    s.add(Run(pr_id=record.id, head=record.head, force_full=retarget))
+    s.add(Run(pr_id=record.id, head=record.head, force_full=target.needs_full))
+    target.needs_full = False
     return "queued"
 
 

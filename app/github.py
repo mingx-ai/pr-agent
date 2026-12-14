@@ -1,10 +1,12 @@
 """绑定单个 PR 的 GitHub App 客户端。"""
+import base64
 import os
 import re
 import time
 from pathlib import Path
 from string import punctuation
 from textwrap import indent
+from urllib.parse import quote
 
 import httpx
 import jwt
@@ -55,6 +57,10 @@ def _sign(config: dict | None) -> str:
         raise ValueError("请检查 GitHub App 的 RSA 私钥格式") from None
 
 
+class Superseded(RuntimeError):
+    """PR 的提交、目标分支或可审查状态已改变。"""
+
+
 class GitHub:
     def __init__(self, installation_id: int, repo: str, number: int, *, config: dict | None = None):
         self.base = f"/repos/{repo}"
@@ -67,6 +73,7 @@ class GitHub:
         self.credentials = None if config is None else {
             "app_id": config["app_id"], "private_key": config["private_key"]}
         self.installation = installation_id
+        self.expected_base = ""
         self.refresh_at = 0
 
     @staticmethod
@@ -104,6 +111,17 @@ class GitHub:
     def pr(self) -> dict:
         return self._request("GET", self.pull).json()
 
+    def review_comment(self, comment_id: int) -> dict:
+        return self._request("GET", f"/pulls/comments/{comment_id}").json()
+
+    def source(self, path: str, head: str) -> str | None:
+        data = self._request("GET", "/contents/" + quote(path), params={"ref": head}).json()
+        # 大文件、目录和非 UTF-8 源码不跟随外部下载链接。
+        if (isinstance(data, dict) and data.get("type") == "file" and data.get("path") == path
+                and data.get("encoding") == "base64" and isinstance(data.get("content"), str)):
+            return base64.b64decode(data["content"]).decode("utf-8")
+        return None
+
     def files(self) -> list[dict]:
         # PR 文件接口最多返回 3000 条，分页也无法获取剩余项。
         expected = self.pr()["changed_files"]
@@ -134,8 +152,9 @@ class GitHub:
         # 紧邻写入再检查一次，避免在已关闭或已更新的 PR 上发布旧审查。
         pr = self.pr()
         # 转为草稿时 SHA 和 open 状态都可能保持不变。
-        if pr["state"] != "open" or pr.get("draft") or pr["head"]["sha"] != head:
-            raise RuntimeError("PR 已关闭、转为草稿或提交已更新，请重新审查")
+        if (pr["state"] != "open" or pr.get("draft") or pr["head"]["sha"] != head
+                or (self.expected_base and pr.get("base", {}).get("ref") != self.expected_base)):
+            raise Superseded("PR 已关闭、转为草稿、提交或目标分支已更新")
 
     def _own_comments(self, path: str):
         # 标记可被任何参与者复制，仅信任指定机器人自己写入的首行。

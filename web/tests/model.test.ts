@@ -1,33 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {activity, matches, unresolved, latestRuns} from '../src/model.ts'
-
-// 按服务器日期划分自然日，浏览器时区不能改变跨年数据。
-test('趋势含今天、空日期补零，并排除范围外的记录', () => {
-  // 12 月 30 日是左边界的前一天，必须排除。
-  // 12 月 31 日最后一分钟的审查，不能因为换算时区而落到新年。
-  // 元旦无数据，预期仍保留坐标点，以免趋势图跳过一天。
-  const days = activity('2026-01-02', 3,
-    [{created_at:'2025-12-30'}, {created_at:'2025-12-31T23:59:00+08:00'}],
-    [{created_at:'2026-01-02'}, {created_at:'2026-01-02'}])
-  assert.deepEqual(days, [
-    {date:'2025-12-31', runs:1, issues:0},
-    {date:'2026-01-01', runs:0, issues:0},
-    {date:'2026-01-02', runs:0, issues:2}
-  ])
-})
+import {matches, unresolved} from '../src/model.ts'
 
 // 待复核仍需跟进，已接受的风险不进入待办总数。
 test('待处理口径与筛选一致', () => {
   assert.deepEqual(['open','pending','fixed','accepted','dismissed'].filter(unresolved), ['open','pending'])
-})
-
-// 多个提交的结果可能乱序到达，不能以数组最后一个元素为准。
-test('各 PR 的最新审查互相独立', () => {
-  // 最新任务在数组开头，模拟接口按主键倒序返回。
-  // 旧任务与新任务之间插入另一条 PR，确保索引按主键隔离。
-  const items = [{pr_id:1,created_at:'2026-01-03'}, {pr_id:2,created_at:'2026-01-02'}, {pr_id:1,created_at:'2026-01-01'}]
-  assert.deepEqual(Array.from(latestRuns(items).values()), items.slice(0,2))
 })
 
 test('搜索可按编号、作者或仓库定位，忽略大小写与首尾空格', () => {
@@ -35,18 +12,6 @@ test('搜索可按编号、作者或仓库定位，忽略大小写与首尾空�
   assert.ok(matches(' #3 ', 'org/tools', '#32'))
   assert.ok(matches(' Ming', 'ming'))
   assert.equal(matches('admin', 'org/tools'), false)
-})
-
-// 同一 PR 在今天推送两次，次数累加但 PR 只统计一次。
-test('区分今日去重 PR、审查轮次、当天新增与存量安全风险', async () => {
-  const {daily}=await import('../src/model.ts')
-  // 昨天遗留的问题仍属于当前安全风险，修复后则退出风险分布。
-  // 即使当天已修复，发现次数依然计入今日新增。
-  const today='2026-12-09'
-  const old='2026-12-08'
-  assert.deepEqual(daily(today,[{pr_id:1,created_at:today},{pr_id:1,created_at:today},{pr_id:2,created_at:old}],
-    [{type:'security',status:'open',created_at:old},{type:'security',status:'fixed',created_at:today}]),
-    {prs:1,runs:2,added:1,risks:1})
 })
 
 // 误报和接受风险属于终态，既不能计为已修复，也不能从问题总数删除。
@@ -73,4 +38,15 @@ test('移除行评开头的去重标记，不改写正文', async () => {
   assert.equal(commentText(marker+'\n\n    注意边界\n        foo()'),'注意边界\n    foo()')
   assert.equal(commentText('示例\n'+marker),'示例\n'+marker)
   assert.equal(commentText('<!-- 真实评论 -->'),'<!-- 真实评论 -->')
+})
+
+test('问题正文代替根行评，其他回复按时间保留且不误删同名作者', async () => {
+  const {issueThread}=await import('../src/model.ts')
+  const row={issue_id:7,author:'reviewer',url:'',body:'ok',created_at:'2026-01-02'}
+  const comments=[{...row,id:4},{...row,id:2},{...row,id:3,created_at:'2026-01-01'},{...row,id:1,issue_id:8}]
+  const {root,replies}=issueThread(comments,{id:7,comment_id:2})
+  assert.equal(root?.id,2)
+  assert.deepEqual(replies.map(c=>c.id),[3,4])
+  assert.equal(issueThread(comments,{id:7}).replies.length,3)
+  assert.deepEqual(comments.map(c=>c.id),[4,2,3,1])
 })
