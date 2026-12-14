@@ -95,35 +95,39 @@ def _parse(file):
     return added, anchors
 
 
-def relocate(delta: list[dict], issue: dict) -> tuple[str, int]:
+def relocate(delta: list[dict], issue: dict, cache=None) -> tuple[str, int]:
     """将原提交上的问题位置映射到新提交，不为被替换的行猜测位置。"""
     path, line = issue["path"], issue["line"]
-    for file in delta:
+    if cache is None:
+        cache = {}
+    if path not in cache:
         # 匹配旧侧路径。改名后同名新建的文件不能继承原问题。
-        if file.get("previous_filename", file["filename"]) != path or file.get("status") == "added":
-            continue
-        target = file["filename"]
-        try:
-            added, anchors = _parse(file)
-        except ValueError:
-            # 纯改名和不完整 patch 都只能可靠地映射路径。
-            return target, line
-        # 只迁移唯一的原文移动；重复语句或改写后的代码不猜测目标。
-        if line in anchors and anchors[line][2]:
-            text = issue["snippet"].strip()
-            moved = [n for n, code in added.items() if code == text]
-            if anchors[line][0] == text and len(moved) == 1 and sum(
-                    removed and code == text for code, _, removed in anchors.values()) == 1:
-                return target, moved[0]
-            return target, line
-        # 先扣掉目标之前的删除行，得到去掉所有新增行后的中间位置。
-        # 再按新侧行号依次插回新增行，连续插入时比较的是更新后的位置。
-        shifted = line - sum(1 for n, (_, _, removed) in anchors.items() if removed and n < line)
-        for n in added:
-            if n <= shifted:
-                shifted += 1
-        return target, shifted
-    return path, line
+        file = next((f for f in delta if f.get("previous_filename", f["filename"]) == path
+                     and f.get("status") != "added"), None)
+        if file is None:
+            cache[path] = path, {}, {}
+        else:
+            try:
+                cache[path] = file["filename"], *_parse(file)
+            except ValueError:
+                # 纯改名和不完整 patch 都只能可靠地映射路径。
+                cache[path] = file["filename"], {}, {}
+    target, added, anchors = cache[path]
+    # 只迁移唯一的原文移动；重复语句或改写后的代码不猜测目标。
+    if line in anchors and anchors[line][2]:
+        text = issue["snippet"].strip()
+        moved = [n for n, code in added.items() if code == text]
+        if anchors[line][0] == text and len(moved) == 1 and sum(
+                removed and code == text for code, _, removed in anchors.values()) == 1:
+            return target, moved[0]
+        return target, line
+    # 先扣掉目标之前的删除行，得到去掉所有新增行后的中间位置。
+    # 再按新侧行号依次插回新增行，连续插入时比较的是更新后的位置。
+    shifted = line - sum(1 for n, (_, _, removed) in anchors.items() if removed and n < line)
+    for n in added:
+        if n <= shifted:
+            shifted += 1
+    return target, shifted
 
 
 def _public(address):
@@ -348,6 +352,7 @@ def _validate(reply, lines, proofs, scope=None):
 
     # 只有有效复核才占用 ID，防止前一条格式错误阻断后续合法结论。
     pending = proofs.copy()
+    missing = set(proofs)
     for pos, check in enumerate(reply["checks"], 1):
         prefix = f"复核 #{pos}："
         if not isinstance(check, dict):
@@ -357,6 +362,7 @@ def _validate(reply, lines, proofs, scope=None):
         if type(ident) is not int or ident not in pending:
             warnings.append(prefix + "id 重复或不属于本批")
             continue
+        missing.discard(ident)
         if verdict not in ("fixed", "open", "unknown"):
             warnings.append(prefix + "verdict 无效")
             continue
@@ -370,7 +376,8 @@ def _validate(reply, lines, proofs, scope=None):
             warnings.append(prefix + "evidence 未通过校验")
         # 原始证据仅用于比对，不允许模型附带字段覆盖处理状态。
         verified.append(dict(id=ident, verdict=verdict, reason=reason))
-    # 遗漏复核不能静默记为已修复。
+    # 无效结论已单独告警，完全遗漏的复核也不能算作完整覆盖。
+    warnings.extend(f"遗漏历史问题 #{i} 的复核结论" for i in sorted(missing))
     verified.extend(dict(id=i, verdict="unknown", reason="模型未返回复核结论") for i in pending)
     summary = reply["summary"]
     if corrected:
@@ -491,7 +498,7 @@ def _parts(path, patch, reportable, old):
 
 def review(files: list[dict], previous: list[dict], delta: list[dict] | None, *,
            rules=(), progress=None, config=None, usage=None, checkpoint=None, history_delta=None) -> dict:
-    """首次审查使用 PR，增量审查只发送上次审查以来的差异。"""
+    """首次审查使用 PR，增量审查遇到纯删除时回看该文件的 PR 差异。"""
     # None 表示从基线全量扫描，空数组则表明已比较且无差异。
     current = {f["filename"]: f for f in files}
     partial = False
@@ -531,6 +538,14 @@ def review(files: list[dict], previous: list[dict], delta: list[dict] | None, *,
             except ValueError:
                 # 历史补丁不完整时仍审查当前 PR 可定位的新增行。
                 partial = True
+        # 仅删除保护条件也可能让原有 PR 新增行重新出现风险。按连续编辑判断，
+        # 避免另一处新增掩盖本处删除。上面的历史证据仍取自两次提交之间。
+        if delta is not None and full and (
+                not reportable or any(removed and not edits for _, edits, removed in anchors.values())):
+            file, added, reportable = current[path], full, full
+        # 已完全撤回的文件不再属于 PR。仍在 PR 中却没有可定位行的删除无法完整审查。
+        if path in current and not full:
+            partial = True
         if not reportable and not old:
             continue
         patch = _numbered_patch(file["patch"], added, reportable)

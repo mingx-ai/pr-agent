@@ -205,3 +205,15 @@ def test_comment_keeps_untrusted_text_in_its_section():
     assert body.startswith("marker\n\n### 🟠 高危 · 缺陷｜风险")
     assert all(x not in body for x in ("@admin", "<!-- fake", "\n## 假标题", "![图]", "https://", "\n```"))
     assert body.endswith("    ```\n    # forged")
+
+
+def test_retarget_prevents_comment_and_summary(github):
+    api, responses, calls = github
+    api.expected_base = "dev"
+    current = dict(PR, base={"ref": "main"})
+    responses.extend([[], current, [], current])
+    with pytest.raises(RuntimeError):
+        api.publish(HEAD, [ISSUE])
+    with pytest.raises(RuntimeError):
+        api.summary("原目标分支的结论", head=HEAD)
+    assert all(r.method == "GET" for r in calls)

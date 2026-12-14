@@ -29,7 +29,7 @@ python3 -m venv .venv
 
 - Worker 领取任务时固定当时启用的版本。修改不会打断正在执行的任务，也不会自动触发历史 PR。规范变化后，该 PR 下一轮会重新检查整个 PR 差异，仍受可审查文件、行号和模型输入上限约束。
 - 同一轮的所有批次和失败重试复用快照。进入「拉取请求 → PR 标题 → 审查记录 → 本轮审查规范」查看当时的版本和全文。停用或删除规则不会改写旧记录。
-- 升级沿用旧目录、数据库、Compose 项目名称与评论去重标记。用 `docker compose up --build -d --wait` 同时更新 API 和 Worker，首次启动自动创建所需新表，无需清空数据。
+- 升级沿用旧目录、数据库、Compose 项目名称与评论去重标记。用 `docker compose up --build -d --wait` 同时更新前端、API 和 Worker。启动时自动补建 `review_targets` 表，无需清空数据。已有审查记录的 PR 首次收到包含目标分支的事件时，会安排下次审查全量检查一次，以免误用旧基线。
 
 ## 使用 GitHub.com
 
@@ -88,6 +88,8 @@ docker compose logs --tail=60 worker
 - 推送修复提交。基线取最近已保存分析结果的提交，跳过中间未完成分析的轮次。新推送抵达后，旧轮停止发起后续批次。即使退回全量审查，也单独比较两次提交，核对原问题是否修复。未触及的旧问题保留状态，代码移动不算修复。模型需要引用实际修改证据，证据不足标记待复核。人工可标记误报、接受风险、修复或重新打开。不会代替开发者在 GitHub 关闭讨论。
 - 重投同一 delivery 不会新增轮次。模型输出截断、JSON 无效或整批结构错误时，系统仅对该批自动重试一次。单条问题校验失败会保留其他有效结果，标记为部分完成，管理员审查记录的摘要会按批次显示过滤总数和前 3 条原因。
 - 审查失败时从 PR → 审查记录重试当前版本。同一轮复用输入、规则和模型一致的已校验批次。全轮结果保存后清除断点，发布失败可单独续发评论。过期提交不再发布。漏发事件可在 GitHub Recent Deliveries 手动重投。
+- 改目标分支后，即使提交号相同，也会发起全量审查，原目标的失败任务不能重试。草稿期间发生的目标变更会保留到转为待审。编辑标题事件先带来新提交时也会排队，避免漏掉晚到的推送。
+- 同时在两个页面处理一条问题时，后提交的旧表单会提示冲突。升级后请刷新已打开的页面。调用 `POST /api/issues/{issue_id}/status` 时需带上问题详情中的 `updated_at` 原值。收到 409 后先重新读取详情、核对状态，再决定是否提交。
 
 ## 怎么读源码
 
@@ -95,7 +97,9 @@ docker compose logs --tail=60 worker
 
 | 文件 | 负责的事情 |
 | --- | --- |
-| [main.py](app/main.py) | HTTP 验签、后台认证、看板、人工处理和失败重试 |
+| [main.py](app/main.py) | HTTP 验签、后台认证、人工处理和失败重试 |
+| [dashboard.py](app/dashboard.py) | 看板统计、分页筛选与 PR 详情 |
+| [run_state.py](app/run_state.py) | 跟踪目标分支，按当前提交和目标变更确定有效审查轮次 |
 | [settings.py](app/settings.py) | 管理配置读写、加密、版本冲突、连接测试及同步入口 |
 | [hooks.py](app/hooks.py) | 识别事件、同一版本去重、记录回复及讨论状态 |
 | [db.py](app/db.py) | PR、审查轮次、问题、评论、历史和投递记录 |
@@ -107,15 +111,17 @@ docker compose logs --tail=60 worker
 | [pipeline.py](app/pipeline.py) | 从 process 开始，串起 analyze、reconcile 和 publish |
 | [github.py](app/github.py) | App 签名、安装令牌、文件分页、比较提交和发布评论 |
 | [reviewer.py](app/reviewer.py) | 模型提示词、分批、行号匹配、历史证据及修复验证 |
-| [web/src](web/src) | main.tsx 负责页面，Overview 是看板，Details 是抽屉，model.ts 统一统计口径 |
+| [web/src](web/src) | main.tsx 负责页面，Overview 是看板，Details 是抽屉，model.ts 定义数据类型与查询参数 |
 
 ## 指标和边界
 
 - 按北京时间和任务创建时间统计。当天同一 PR 产生三轮任务，计 1 个 PR、3 轮。失败重试沿用原任务。新增问题按首次发现日期统计，回复数不增加问题数。
 - 待处理包括待复核。疑似安全风险按未解决的 security 问题计数，属于模型判断，尚未接入独立漏洞扫描器。已修复是当前状态，包含有证据的模型复核和人工决定。
+- 增量中单独删除保护逻辑时，会重新检查该文件在当前 PR 中的可评论行。文件仍有差异却没有可定位行、模型遗漏应复核的历史问题或审查期间人工修改了待复核问题时，审查会标记为部分完成。
 - 审查范围是 GitHub 返回的 diff。模型看到的可评论行带有新侧行号。行号不符时，仅在同文件的可评论范围内按唯一整行原文纠偏，重复文本或证据不足时不猜测位置。超限文件优先按完整变更块分批，纯新增文件可按整行拆分。每批最多 24,000 字符、最多 12 批。敏感路径、缺失或过大的补丁等会导致部分完成。强推分叉、目标分支更换或上一轮不完整时回退全量。无法确认历史问题已修复时保留问题。
 - 代码变更与相关历史问题会发到所配置的模型服务。路径过滤不能保证删除业务代码中的所有秘密。数据库保存问题片段和评论，需限制访问、定期备份。只对授权仓库和可信模型启用。
-- 当前是单管理员后台，按应用安装范围管理仓库。后台拉取全部审查记录与问题，投递日志展示最近 300 条。适用于先在小团队试用。评论同步依赖收到的 Webhook，不会自动回填接入前的历史 PR。
+- 当前是单管理员后台，按应用安装范围管理仓库。看板通过 `/api/dashboard/view` 加载汇总或当前页，每页 12 条，投递日志限最近 300 条。打开 PR 时才从 `/api/pulls/{pr_id}` 读取该 PR 的历史。旧的 `/api/dashboard` 快照接口仍可用。评论同步依赖收到的 Webhook，不会自动回填接入前的历史 PR。
+- 访客按文件名搜索需先选定公开仓库。页面按仓库分批查询可见问题的位置，每次最多带 100 个问题 ID，同时最多发出 3 个请求。无法确认仓库公开时隐藏位置。
 - 401 先核对签名密钥、请求体是否被代理重写或后台登录密码。任务长期排队检查 Worker 和 Redis。鉴权失败核对 App ID、安装范围和 PEM 可读性；发布失败核对机器人登录名及 PR 写权限。模型阶段失败核对地址、JSON 输出支持和模型授权。
 
 ## 运行测试
@@ -127,5 +133,9 @@ docker compose logs --tail=60 worker
 ```
 
 [两轮集成测试](tests/test_integration.py) 使用临时 RSA 密钥、真实签名、SQLite 和模拟 HTTP 传输，覆盖首次审查、行评发布、增量复核和摘要更新，不会调用真实模型或写入仓库。
+
+如需运行 [PostgreSQL 并发测试](tests/test_postgres_worker.py)，在测试环境中将 `PR_AGENT_TEST_DB` 设为专用 PostgreSQL 测试库的 SQLAlchemy 连接地址。测试账号需有创建 schema 的权限。每个用例独立建表并在结束时删除对应 schema，Celery Worker 使用内存队列。未设置时跳过这些用例。
+
+运行依赖范围维护在 `requirements.in`，部署使用锁定版本的 `requirements.txt`。修改范围后执行 `uv pip compile requirements.in --python-version 3.12 --universal --no-header --no-annotate -o requirements.txt`，重新安装依赖并运行测试。
 
 进度展示参考 [celery-progress](https://github.com/czue/celery-progress)，审查要求的注入方式参考 [PR-Agent 配置](https://github.com/The-PR-Agent/pr-agent/blob/main/pr_agent/settings/configuration.toml)。开发时参考了 [PR-Agent 的 GitHub 事件处理](https://github.com/The-PR-Agent/pr-agent/blob/main/pr_agent/servers/github_app.py)、[reviewdog 的 GitHub 评论适配](https://github.com/reviewdog/reviewdog/blob/master/service/github/github.go) 和 [FastAPI 全栈模板](https://github.com/fastapi/full-stack-fastapi-template)。本项目独立实现，无需安装这些项目。

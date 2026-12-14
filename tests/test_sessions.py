@@ -90,7 +90,7 @@ def test_cookie_writes_need_same_origin_and_custom_header(db):
     for headers in ({}, {**PORTAL, "Sec-Fetch-Site": "same-site"}, {**PORTAL, "Sec-Fetch-Site": "cross-site"}):
         assert c.delete("/api/session", headers=headers).status_code == 403
         assert c.post("/api/issues/1/status", headers=headers, json={"status":"fixed"}).status_code == 403
-    assert c.post("/api/issues/1/status", headers=REQUIRED, json={"status":"fixed"}).status_code == 404
+    assert c.post("/api/issues/1/status", headers=REQUIRED, json={"status":"fixed", "updated_at":"old"}).status_code == 404
     assert c.get("/api/settings").is_success
 
 

@@ -15,16 +15,18 @@ export const levels = { critical:'严重', high:'高危', medium:'中危', low:'
 export type Severity = keyof typeof levels
 export type Status = keyof typeof statuses
 // id 是平台主键，number 只在单个 GitHub 仓库中唯一。
-// head 用于校验失败轮次是否仍对应最新提交。
 export type PR = {
   id:number; repo:string; number:number; title:string; author:string
   state:keyof typeof states; url:string; updated_at:string; head:string
 }
+export type PullRow = PR & {
+  stage:keyof typeof stages|null; counts:{total:number;open:number;fixed:number}
+}
 // 进行中的任务尚无耗时，不能把缺失时间显示为零秒。
 export type Run = {
   id:number; pr_id:number; head:string; status:keyof typeof stages; created_at:string
-  finished_at:string|null; summary:string; error:string; duration:number|null
-  mode:'full'|'incremental'; tokens:number; files:string[]
+  finished_at:string|null; summary?:string; error?:string; duration:number|null
+  mode:'full'|'incremental'; tokens:number; files?:string[]
 }
 // 问题跨审查轮次保留，定位信息可能因新提交而变化。
 // thread_resolved 是 GitHub 对话标志，status 是独立的处理决定。
@@ -34,13 +36,49 @@ export type Issue = {
   suggestion:string; severity:Severity; type:keyof typeof types; status:Status
   verification:string; thread_resolved:boolean; comment_count?:number; comment_id?:number|null; comment_url:string; created_at:string; updated_at:string
 }
-// 以同一个快照渲染列表、图表和详情，避免局部刷新后数据不一致。
+export type IssueRow=Pick<Issue,'id'|'pr_id'|'title'|'type'|'status'|'severity'|'thread_resolved'|'comment_count'|'updated_at'>
+  & {repo:string;number:number;path?:string;line?:number}
+export type PullSnapshot={pr:PR & {current_run_id:number|null};runs:Run[];issues:IssueRow[]}
+export type Metrics={
+  levels:Partial<Record<Severity,number>>;fixed:number
+  daily:{prs:number;runs:number;added:number;risks:number}
+  days:{date:string;runs:number;issues:number}[]
+}
 export type Dashboard = {
-  demo:boolean; readonly:boolean; authenticated:boolean; today:string; prs:PR[]; runs:Run[]; issues:Issue[]
+  demo:boolean; readonly:boolean; authenticated:boolean; today:string; repos:string[];active:number
+  overview?:Metrics;prs?:PullRow[]; issues?:IssueRow[];page?:number;total?:number
+  // webhook 投递编号为字符串，与内部自增主键不同。
+  events?:{id:string; event:string; action:string; repo:string; status:string; created_at:string}[]
+}
+export type Detail = {
+  issue:Issue
   comments:{id:number; issue_id:number; author:string; body:string; url:string; created_at:string}[]
   history:{id:number; issue_id:number; status:Status; reason:string; created_at:string}[]
-  // webhook 投递编号为字符串，与内部自增主键不同。
-  events:{id:string; event:string; action:string; repo:string; status:string; created_at:string}[]
+}
+
+export function canRetry(pr:Pick<PullSnapshot['pr'],'state'|'head'|'current_run_id'>,run:Pick<Run,'id'|'status'|'head'>) {
+  return pr.state==='open'&&run.status==='failed'&&run.head===pr.head&&run.id===pr.current_run_id
+}
+
+export type Decision=Pick<Issue,'status'|'updated_at'> & {reason:string}
+// 初次填写状态或理由时固定详情版本。后续刷新不能把旧草稿伪装成基于新版本的操作。
+export function decision(issue:Pick<Issue,'status'|'updated_at'>,draft?:Decision,change?:Partial<Pick<Decision,'status'|'reason'>>):Decision {
+  return {...(draft??{status:issue.status,updated_at:issue.updated_at,reason:''}),...change}
+}
+
+export function locationPaths(rows:Pick<IssueRow,'repo'|'id'|'pr_id'>[]) {
+  const groups=new Map<string,{pr:number;ids:number[]}>()
+  for(const row of rows){
+    const group=groups.get(row.repo)??{pr:row.pr_id,ids:[]}
+    group.ids.push(row.id)
+    groups.set(row.repo,group)
+  }
+  const paths:string[]=[]
+  for(const {pr,ids} of groups.values()){
+    // 列表最多 12 条，同一 PR 抽屉可能跨越多次审查积累超过 100 个问题。
+    for(let i=0;i<ids.length;i+=100) paths.push('/api/pulls/'+pr+'/issue-locations?ids='+ids.slice(i,i+100).join(','))
+  }
+  return paths
 }
 
 // 全文匹配按字段独立进行，不允许跨字段边界意外命中。
@@ -49,54 +87,6 @@ export const matches = (q:string, ...fields:string[]) =>
 
 // 已接受风险、误报和修复均不进入当前风险统计。
 export const unresolved = (status:string) => status === 'open' || status === 'pending'
-
-// 同一 PR 的历史任务不会因后续推送消失，列表只展示最新创建的任务。
-// 时间戳相同时按任务编号打破平局，避免重载后状态跳动。
-export function latestRuns<T extends {pr_id:number; created_at:string; id?:number}>(runs:T[]) {
-  // 每个 PR 仅保存一个索引项，保留原任务对象供详情和状态筛选复用。
-  const latest = new Map<number,T>()
-  for (const run of runs) {
-    const old = latest.get(run.pr_id)
-    if (!old || run.created_at > old.created_at ||
-      (run.created_at === old.created_at && Number(run.id) > Number(old.id))) latest.set(run.pr_id, run)
-  }
-  return latest
-}
-
-// 接口统一使用北京时间。UTC 只用于日期加减，浏览器所在时区不会影响统计窗口。
-// 每个任务计一次，历史问题的复核和状态变更不重复计入新增问题。
-type Dated = { created_at:string }
-export function activity(today:string, count:number, runs:Dated[], issues:Dated[]) {
-  // 先按日期聚合两个序列，避免为每个刻度重复扫描全部历史。
-  const total = (rows:Dated[]) => {
-    const buckets = new Map<string,number>()
-    for (const row of rows) {
-      // 时间戳已经带有 +08:00，直接取日期以保留跨午夜的归属。
-      const date = row.created_at.slice(0,10)
-      buckets.set(date, (buckets.get(date) ?? 0) + 1)
-    }
-    return buckets
-  }
-  const reviews = total(runs), findings = total(issues)
-  // 先生成日期网格，使没有任务的日期也保留刻度。
-  return Array.from({length:count}, (_,i) => {
-    const date = new Date(Date.parse(today) - (count - i - 1) * 86400000).toISOString().slice(0,10)
-    return {date, runs:reviews.get(date) ?? 0, issues:findings.get(date) ?? 0}
-  })
-}
-
-// 今日按创建时间统计，安全风险则涵盖所有日期未解决的安全问题。
-export function daily(today:string, runs:Pick<Run,'pr_id'|'created_at'>[], issues:Pick<Issue,'type'|'status'|'created_at'>[]) {
-  // 以创建时间归属轮次，跨日完成的任务不会从前一天的趋势中消失。
-  const current=runs.filter(r=>r.created_at.startsWith(today))
-  return {
-    // 去重键使用内部主键，不同仓库的相同 PR 编号各计一次。
-    prs:new Set(current.map(r=>r.pr_id)).size,
-    runs:current.length,
-    added:issues.filter(i=>i.created_at.startsWith(today)).length,
-    risks:issues.filter(i=>i.type==='security'&&unresolved(i.status)).length
-  }
-}
 
 // 以问题而不是评论为单位汇总，避免多条回复让数字膨胀。
 // 按内部 PR 主键分组，跨仓库的同号 PR 不会合并。
@@ -125,7 +115,7 @@ export function commentText(body:string) {
 }
 
 // 根行评已由结构化问题展示。只按 GitHub ID 排除，保留机器人后续回复。
-export function issueThread(comments:Dashboard['comments'], issue:Pick<Issue,'id'|'comment_id'>) {
+export function issueThread(comments:Detail['comments'], issue:Pick<Issue,'id'|'comment_id'>) {
   const thread=comments.filter(c=>c.issue_id===issue.id)
   return {
     root:thread.find(c=>c.id===issue.comment_id),
