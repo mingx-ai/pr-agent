@@ -6,11 +6,11 @@ import {agentState, dashboardKey, elapsed, steps, type Agent, type Job} from './
 import './agentStatus.css'
 
 // 按后端阶段定位当前步骤。即使所有批次都分析完，也要等校验和发布。
-const stages=Object.keys(steps) as Job['stage'][]
+const stages=Object.keys(steps) as (keyof typeof steps)[]
 type OpenPR=(id:number)=>void
 
 function Review({job,live,onPR}:{job:Job;live:boolean;onPR:OpenPR}) {
-  const current=stages.indexOf(job.stage)
+  const current=stages.indexOf(job.stage==='deepening'?'analyzing':job.stage)
   // 失联后只展示最后一次上报的耗时，避免误导为仍在运行。
   const end=live?Date.now():Date.parse(job.updated_at)
   // 仓库名与 PR 编号一起显示，避免跨仓库同号任务混淆。
@@ -27,7 +27,8 @@ function Review({job,live,onPR}:{job:Job;live:boolean;onPR:OpenPR}) {
     <ol aria-label="审查阶段" className="agent-steps">
       {stages.map((step,i)=><li key={step} className={i<current?'passed':''}
         aria-current={i===current?'step':undefined}>
-        <i aria-hidden>{i<current?<Check weight="bold"/>:i+1}</i>{steps[step]}
+        <i aria-hidden>{i<current?<Check weight="bold"/>:i+1}</i>
+        {step==='analyzing'&&job.stage==='deepening'?'深度审查':steps[step]}
       </li>)}
     </ol>
     <div className="agent-meta">

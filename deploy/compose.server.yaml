@@ -13,3 +13,12 @@ services:
   worker:
     image: pr-agent:local
     restart: unless-stopped
+  dispatcher:
+    image: pr-agent:local
+    restart: unless-stopped
+  repository-worker:
+    image: pr-agent:local
+    restart: unless-stopped
+  beat:
+    image: pr-agent:local
+    restart: unless-stopped

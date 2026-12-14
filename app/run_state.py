@@ -13,7 +13,7 @@ class ReviewTarget(Base):
     conflicting = Column(Boolean, nullable=False, default=False)
 
 
-def current_runs(pr_id=None):
+def current_runs(pr_ids=None):
     # 乱序投递可能使最新入库的轮次指向旧提交。改目标后的同一 SHA 也属于不同版本。
     latest = func.max(case((Run.head == Pull.head, Run.id)))
     boundary = func.max(case((Run.force_full, Run.id), else_=0))
@@ -21,10 +21,10 @@ def current_runs(pr_id=None):
              .outerjoin(ReviewTarget, ReviewTarget.pr_id == Run.pr_id)
              .where(ReviewTarget.needs_full.is_not(True))
              .group_by(Run.pr_id).having(latest >= boundary))
-    if pr_id is not None:
-        query = query.where(Run.pr_id == pr_id)
+    if pr_ids is not None:
+        query = query.where(Run.pr_id.in_(pr_ids))
     return query.subquery()
 
 
 def current_run_id(s, pr):
-    return s.scalar(select(current_runs(pr.id).c.run_id))
+    return s.scalar(select(current_runs([pr.id]).c.run_id))

@@ -6,7 +6,7 @@ from sqlalchemy import select, text
 
 from .repositories import SyncState, lookup, permits
 from .run_state import ReviewTarget
-from .db import CHINA, Comment, Event, History, Issue, Pull, Run, now
+from .db import CHINA, Comment, CommentVersion, Event, History, Issue, Pull, Run, now
 
 # 从草稿转为待审时，即使没有新提交也需要检查是否已有审查任务。
 TRIGGERS = {"opened", "synchronize", "reopened", "ready_for_review"}
@@ -131,28 +131,47 @@ def sync_comment(s, pr, event, action, body):
     # PR 中还有开发者自行发起的讨论，未匹配到本地问题时跳过。
     if not issue:
         return "ignored"
+    if action not in ({"resolved", "unresolved"} if thread else {"created", "edited", "deleted"}):
+        return "ignored"
+    # 同一 PR 已持锁。删除为终态，GitHub 的删除事件可能仍携带最后一次编辑的时间。
+    # 讨论只能用讨论本身的更新时间，根评论时间不能代表关闭、重新打开的先后。
+    source = body["thread"] if thread else c
+    stamp = source.get("updated_at") or source.get("created_at")
+    version = datetime.fromisoformat(stamp).astimezone(CHINA).isoformat(timespec="microseconds") if stamp else ""
+    prior = s.get(CommentVersion, (c["id"], thread))
+    if prior and prior.action == "deleted":
+        return "stale"
+    current = None if thread else s.get(Comment, c["id"])
+    if prior and action != "deleted":
+        if version < prior.source_time or (action == "created" and prior.action == "edited"):
+            return "stale"
+        if version == prior.source_time and action == prior.action:
+            if thread or (current and current.body == c.get("body")):
+                return "duplicate"
+            # 秒级时间戳无法区分两次编辑。有前文时只接受衔接当前版本的改动。
+            previous = body.get("changes", {}).get("body", {}).get("from")
+            if current and previous is not None and current.body != previous:
+                return "stale"
+    s.merge(CommentVersion(comment_id=c["id"], thread=thread, source_time=version, action=action))
     if thread:
-        if action not in {"resolved", "unresolved"}:
-            return "ignored"
         issue.thread_resolved = action == "resolved"
         label = "关闭" if issue.thread_resolved else "重新打开"
         # 此处只改讨论标志，不能变更问题本身的修复状态。
         s.add(History(issue_id=issue.id, status=issue.status, reason=f"GitHub 讨论已{label}"))
     elif action == "deleted":
         # 删除事件也可能先于本地同步到达，因此要先确认评论是否存在。
-        old = s.get(Comment, c["id"])
-        if old:
-            s.delete(old)
+        if current:
+            s.delete(current)
         # 删除普通回复不会影响原行评链接，删除根评论才清空这个入口。
         if root == c["id"]:
             issue.comment_url = ""
-    elif action in {"created", "edited"}:
+    else:
         # 使用评论原始创建时间，避免编辑旧回复时把它移到讨论末尾。
-        timestamp = datetime.fromisoformat(c["created_at"]).astimezone(CHINA).isoformat() if c.get("created_at") else now()
+        timestamp = current.created_at if current else now()
+        if c.get("created_at"):
+            timestamp = datetime.fromisoformat(c["created_at"]).astimezone(CHINA).isoformat()
         # merge 以评论 ID 匹配记录，编辑事件会更新已有内容。
         s.merge(Comment(id=c["id"], issue_id=issue.id, author=c["user"]["login"],
                         body=c["body"], url=c.get("html_url", ""), created_at=timestamp))
-    else:
-        return "ignored"
     issue.updated_at = now()
     return "synced"

@@ -32,12 +32,15 @@ export type Run = {
 // thread_resolved 是 GitHub 对话标志，status 是独立的处理决定。
 // verification 保留最近一次复核依据，不能从对话是否关闭推导。
 export type Issue = {
-  id:number; pr_id:number; path:string; line:number; title:string; description:string
+  id:number; pr_id:number; path:string; line:number; side?:'LEFT'|'RIGHT'; title:string; description:string
   suggestion:string; severity:Severity; type:keyof typeof types; status:Status
   verification:string; thread_resolved:boolean; comment_count?:number; comment_id?:number|null; comment_url:string; created_at:string; updated_at:string
 }
 export type IssueRow=Pick<Issue,'id'|'pr_id'|'title'|'type'|'status'|'severity'|'thread_resolved'|'comment_count'|'updated_at'>
-  & {repo:string;number:number;path?:string;line?:number}
+  & {repo:string;number:number;path?:string;line?:number;side?:Issue['side']}
+export function issueLocation(row?:Pick<IssueRow,'path'|'line'|'side'>) {
+  return row?.path?row.path+':'+row.line+(row.side==='LEFT'?'（删除行）':''):''
+}
 export type PullSnapshot={pr:PR & {current_run_id:number|null};runs:Run[];issues:IssueRow[]}
 export type Metrics={
   levels:Partial<Record<Severity,number>>;fixed:number
@@ -56,8 +59,9 @@ export type Detail = {
   history:{id:number; issue_id:number; status:Status; reason:string; created_at:string}[]
 }
 
-export function canRetry(pr:Pick<PullSnapshot['pr'],'state'|'head'|'current_run_id'>,run:Pick<Run,'id'|'status'|'head'>) {
-  return pr.state==='open'&&run.status==='failed'&&run.head===pr.head&&run.id===pr.current_run_id
+export function canRetry(pr:Pick<PullSnapshot['pr'],'state'|'head'|'current_run_id'>,run:Pick<Run,'id'|'status'|'head'|'incomplete_files'>) {
+  const actionable=run.status==='failed'||(run.status==='partial'&&!!run.incomplete_files?.length)
+  return pr.state==='open'&&actionable&&run.head===pr.head&&run.id===pr.current_run_id
 }
 
 export type Decision=Pick<Issue,'status'|'updated_at'> & {reason:string}
@@ -119,6 +123,6 @@ export function issueThread(comments:Detail['comments'], issue:Pick<Issue,'id'|'
   const thread=comments.filter(c=>c.issue_id===issue.id)
   return {
     root:thread.find(c=>c.id===issue.comment_id),
-    replies:thread.filter(c=>c.id!==issue.comment_id).sort((a,b)=>a.created_at.localeCompare(b.created_at))
+    replies:thread.filter(c=>c.id!==issue.comment_id).sort((a,b)=>Date.parse(a.created_at)-Date.parse(b.created_at)||a.id-b.id)
   }
 }

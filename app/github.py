@@ -15,6 +15,7 @@ from cryptography.exceptions import UnsupportedAlgorithm
 # 仓库名仅用于构造路径，不读取回调中可能包含的完整请求地址。
 # 所有带安装令牌的请求都限制在 GitHub.com 官方 REST 服务。
 API = "https://api.github.com"
+MAX_SOURCE_BYTES = 256 * 1024
 # 摘要在同一 PR 的不同提交间复用，因此标记不含 SHA。
 SUMMARY = "<!-- mr-agent:summary -->"
 
@@ -75,12 +76,14 @@ class GitHub:
         self.installation = installation_id
         self.expected_base = ""
         self.refresh_at = 0
+        self.budget = None
 
     @staticmethod
-    def _send(method: str, path: str, token: str, **kwargs) -> httpx.Response:
+    def _send(method: str, path: str, token: str, *, budget=None, **kwargs) -> httpx.Response:
         # 固定 API 域名并禁止重定向，避免把用户令牌发送到其他主机。
         # 异常只包含状态和请求 URL，响应中可能有源码，不能直接写入日志。
-        response = httpx.request(method, API + path, timeout=20, follow_redirects=False,
+        timeout = budget.timeout(20) if budget else 20
+        response = httpx.request(method, API + path, timeout=timeout, follow_redirects=False,
                                  headers={"Authorization": f"Bearer {token}",
                                           "Accept": "application/vnd.github+json",
                                           "X-GitHub-Api-Version": "2026-03-10"}, **kwargs)
@@ -94,9 +97,9 @@ class GitHub:
             signed = _sign(self.credentials)
             url = f"/app/installations/{self.installation}/access_tokens"
             # App JWT 仅用于交换令牌，不直接访问仓库端点。
-            self.token = self._send("POST", url, signed).json()["token"]
+            self.token = self._send("POST", url, signed, budget=self.budget).json()["token"]
             self.refresh_at = now + 3000
-        return self._send(method, self.base + path, self.token, **kwargs)
+        return self._send(method, self.base + path, self.token, budget=self.budget, **kwargs)
 
     def _pages(self, path: str):
         # 仅以 Link 的 next 关系判断是否继续；不请求响应指定的外部 URL。
@@ -120,6 +123,36 @@ class GitHub:
         if (isinstance(data, dict) and data.get("type") == "file" and data.get("path") == path
                 and data.get("encoding") == "base64" and isinstance(data.get("content"), str)):
             return base64.b64decode(data["content"]).decode("utf-8")
+        return None
+
+    def code_tree(self, head: str) -> list[dict]:
+        # Git Trees 需要树对象。从本轮提交解析一次，不能让分支移动改变工具读取的代码。
+        if not re.fullmatch("[0-9a-f]{40}", head):
+            raise ValueError
+        commit = self._request("GET", f"/git/commits/{head}").json()
+        tree = commit["tree"]["sha"]
+        if commit["sha"] != head or not re.fullmatch("[0-9a-f]{40}", tree):
+            raise ValueError
+        data = self._request("GET", f"/git/trees/{tree}", params={"recursive": "1"}).json()
+        if data["sha"] != tree or data["truncated"] is not False or not isinstance(data["tree"], list):
+            raise ValueError
+        return data["tree"]
+
+    def code_blob(self, sha: str) -> str | None:
+        # 仅读取已筛选的普通文件对象。不解析软链接、不访问下载地址。
+        if not re.fullmatch("[0-9a-f]{40}", sha):
+            raise ValueError
+        data = self._request("GET", f"/git/blobs/{sha}").json()
+        if (not isinstance(data, dict) or data.get("sha") != sha or data.get("encoding") != "base64"
+                or type(data.get("size")) is not int or not 0 < data["size"] <= MAX_SOURCE_BYTES
+                or not isinstance(data.get("content"), str) or len(data["content"]) > MAX_SOURCE_BYTES * 2):
+            return None
+        try:
+            raw = base64.b64decode("".join(data["content"].split()), validate=True)
+            if len(raw) == data["size"] and b"\x00" not in raw:
+                return raw.decode("utf-8")
+        except ValueError:
+            pass
         return None
 
     def files(self) -> list[dict]:
@@ -190,7 +223,7 @@ class GitHub:
 
         # 写入成功后若响应丢失，下一次只补发 GitHub 中尚未出现的问题。
         recover(self.pull + "/comments")
-        pending = [{"path": i["path"], "line": i["line"], "side": "RIGHT", "body": _body(m, i)}
+        pending = [{"path": i["path"], "line": i["line"], "side": i.get("side", "RIGHT"), "body": _body(m, i)}
                    for m, i in by_marker.items() if i["id"] not in found]
         if pending:
             self._check_head(head)

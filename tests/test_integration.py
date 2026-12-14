@@ -1,4 +1,5 @@
 """离线贯通两轮审查，只在 HTTP 传输边界替换 GitHub 和模型服务。"""
+import base64
 import hmac
 import json
 
@@ -29,7 +30,9 @@ def test_signed_push_fixes_existing_review_without_duplicate_comment(tmp_path, m
 
     # 两轮 PR 文件均相对目标分支新增一行，只有 compare 接口能看到旧代码被替换。
     first, second = "a" * 40, "b" * 40
-    before, after = "return a / b", "return a / b if b else 0"
+    before, after = "return total / count()", "return total / count() if count() else 0"
+    tree, blob = "c"*40, "d"*40
+    source = b"def count():\n    return len(items)\n"
     # 旧侧和新侧都只有第一行，证据逐字取自新侧。
     delta = f"@@ -1 +1 @@\n-{before}\n+{after}"
     # 保存真实发出的正文。读回行评和更新摘要时只返回之前实际创建的内容。
@@ -44,10 +47,23 @@ def test_signed_push_fixes_existing_review_without_duplicate_comment(tmp_path, m
         if request.url.host == "model.invalid":
             # 从真实请求提取复核 ID，验证问题从数据库回到模型时仍可关联。
             assert path == "/v1/chat/completions" and auth == "Bearer model-key"
-            # 当前 PR 只包含一个文件，额外发送其他文件会导致解包失败。
-            item, = json.loads(payload["messages"][-1]["content"])
-            assert item["reportable"] == [1]
-            if head == first:
+            messages = payload["messages"]
+            data = json.loads(messages[-1]["content"])
+            if isinstance(data, list):
+                # 初审和增量复核只发送本批的变更。
+                item, = data
+                assert item["reportable"] == [1]
+            if isinstance(data, dict):
+                # 只有初次审查的高风险发现触发工具调用。
+                assert head == first and payload["max_tokens"] == 4096
+                if len(messages) == 2:
+                    assert data["files"] == ["helpers.py"] and data["candidates"]["1"]["rule"] == "division"
+                    result = dict(action="query", queries=[dict(tool="search_code", symbol="count")])
+                else:
+                    assert len(messages) == 4 and data["results"][0][0]["lines"][1] == [2, "    return len(items)"]
+                    proof = dict(path="helpers.py", target="ratio.py", line=1, quote="def count():", symbol="count")
+                    result = dict(action="finish", evidence=[proof], dismissed=[], issues=[], checks=[])
+            elif head == first:
                 # 首次发现必须锚定 GitHub 补丁中的新增行。
                 assert not item["previous"]
                 issue = dict(path="ratio.py", line=1, snippet=before, rule="division",
@@ -79,6 +95,14 @@ def test_signed_push_fixes_existing_review_without_duplicate_comment(tmp_path, m
         route = request.method, path.removeprefix("/repos/org/demo")
         if route == ("GET", "/pulls/3"):
             return httpx.Response(200, json=pr)
+        if route == ("GET", "/git/commits/" + first):
+            return httpx.Response(200, json=dict(sha=first, tree={"sha": tree}))
+        if route == ("GET", "/git/trees/" + tree):
+            entry = dict(type="blob", path="helpers.py", size=len(source), sha=blob, mode="100644")
+            return httpx.Response(200, json=dict(sha=tree, truncated=False, tree=[entry]))
+        if route == ("GET", "/git/blobs/" + blob):
+            return httpx.Response(200, json=dict(sha=blob, size=len(source), encoding="base64",
+                                                content=base64.b64encode(source).decode()))
         if route == ("GET", "/pulls/3/files"):
             # 当前文件中只有最新版本的代码。
             code = before if head == first else after
@@ -134,13 +158,14 @@ def test_signed_push_fixes_existing_review_without_duplicate_comment(tmp_path, m
             # 任务异常由流水线记录在数据库，入口正常返回不代表审查成功。
             run = view["runs"][0]
             assert run["status"] == "completed", run["error"]
-            assert run["head"] == head and run["tokens"] == 31
+            assert run["head"] == head and run["tokens"] == (93 if head == first else 31)
             # 任意一轮多建问题、丢失行评关联或重复发布均应失败。
             issue, = view["issues"]
             assert issue["comment_id"] == 88 and len(comments) == len(summaries) == 1
             assert view["comments"][0]["issue_id"] == issue["id"]
             if head == first:
                 assert run["mode"] == "full" and issue["status"] == "open"
+                assert "helpers.py:1" in run["summary"] and "return len(items)" not in run["summary"]
                 assert "除零" in view["comments"][0]["body"]
             else:
                 # 同时验证看板、历史记录与 GitHub 摘要，避免只更新一端。

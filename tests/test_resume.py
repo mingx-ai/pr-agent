@@ -23,7 +23,7 @@ def test_resume_after_invalid_batch(tmp_path, monkeypatch, retry_code, expected_
     api = TestClient(main.create_app(db))
     # 一个文件能完整放下，两个文件必须拆成两批。
     monkeypatch.setattr(reviewer, "MAX_CHARS", 155)
-    git = Mock(bot="review[bot]")
+    git = Mock(bot="review[bot]", code_tree=None)
     git.pr.return_value = {"state":"open", "head":{"sha":"abc"}}
     git.files.return_value = [dict(filename=name, patch="@@ -0,0 +1 @@\n+return a / b")
                               for name in ("a.py", "b.py")]

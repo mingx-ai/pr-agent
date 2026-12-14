@@ -71,7 +71,7 @@ def _issues(readonly):
     columns = [Issue.id, Issue.pr_id, Issue.title, Issue.severity, Issue.type, Issue.status,
                Issue.thread_resolved, Issue.created_at, Issue.updated_at, Pull.repo, Pull.number]
     if not readonly:
-        columns.extend([Issue.path, Issue.line])
+        columns.extend([Issue.path, Issue.line, Issue.side])
     return select(*columns).join(Pull).order_by(Issue.id.desc())
 
 
@@ -117,10 +117,7 @@ def register_dashboard(api, db, demo):
                 data["active"] = s.scalar(select(func.count()).select_from(Issue).join(Pull).where(scope, ACTIVE))
             number = literal("#") + cast(Pull.number, String)
             if tab in ("home", "prs"):
-                current = current_runs()
-                query = (select(*PR_COLUMNS, Run.status.label("stage")).select_from(Pull)
-                         .outerjoin(current, current.c.pr_id == Pull.id).outerjoin(Run, Run.id == current.c.run_id)
-                         .where(scope).order_by(Pull.updated_at.desc(), Pull.id.desc()))
+                query = select(*PR_COLUMNS).where(scope).order_by(Pull.updated_at.desc(), Pull.id.desc())
                 if tab == "home":
                     data["prs"] = [dict(r) for r in s.execute(query.limit(6)).mappings()]
                 else:
@@ -128,8 +125,20 @@ def register_dashboard(api, db, demo):
                     if status:
                         query = query.where(Pull.state == status)
                     if stage:
-                        query = query.where(Run.status == stage)
+                        # 指定审查状态时必须先筛选，再计算页数，不能只过滤当前页。
+                        candidates = query.with_only_columns(Pull.id).order_by(None) if repo or status or q else None
+                        current = current_runs(candidates)
+                        query = (query.join(current, current.c.pr_id == Pull.id)
+                                 .join(Run, Run.id == current.c.run_id).where(Run.status == stage)
+                                 .add_columns(Run.status.label("stage")))
                     data["total"], data["page"], data["prs"] = _page(s, query, page)
+                if data["prs"] and (tab == "home" or not stage):
+                    # 不依赖审查状态的计数和分页无需聚合所有历史轮次。
+                    current = current_runs([p["id"] for p in data["prs"]])
+                    stages = dict(s.execute(select(current.c.pr_id, Run.status).select_from(current)
+                                            .join(Run, Run.id == current.c.run_id)).all())
+                    for pr in data["prs"]:
+                        pr["stage"] = stages.get(pr["id"])
                 _counts(s, data["prs"])
             elif tab == "issues":
                 query = _issues(readonly).where(scope, or_(_search(q, Issue.title, Pull.repo, Pull.author, number),

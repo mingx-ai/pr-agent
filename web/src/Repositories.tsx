@@ -2,7 +2,6 @@ import {useEffect,useState} from 'react'
 import {Alert,Button,Empty,Input,Modal,Pagination,Radio,Select,Skeleton,Switch,Tooltip} from 'antd'
 import {ArrowsClockwise,Info,MagnifyingGlass} from '@phosphor-icons/react'
 import {stamp} from './format'
-import {matches} from './model'
 import {completion,loadRepositories,ruleLabel,saveRepository,
   type Inventory,type Repository} from './repositoryApi'
 import './repositories.css'
@@ -33,7 +32,7 @@ export function Repositories({demo,readOnly,open}:{demo:boolean;readOnly:boolean
   const [custom,setCustom]=useState(false)
 
   // 读写串行执行。保存或同步成功后以服务端返回的最新策略和指标为准。
-  async function update(action:'load'|'refresh'|'save',row?:Repository) {
+  async function update(action:'load'|'refresh'|'save',row?:Repository,signal?:AbortSignal) {
     setBusy(action)
     setError('')
     setNotice('')
@@ -46,20 +45,23 @@ export function Repositories({demo,readOnly,open}:{demo:boolean;readOnly:boolean
         setEdit(undefined)
       }
       // 仅按钮点击携带刷新意图，访客仍可获取最新统计。
-      setData(await loadRepositories(action==='refresh'?{readOnly,onSynced:setNotice}:undefined))
+      const result=await loadRepositories(action==='refresh'?{readOnly,onSynced:setNotice}:undefined,
+        {page,q:query},signal)
+      if(!signal?.aborted) setData(result)
     } catch(e) {
-      setError(e instanceof Error?e.message:'仓库操作失败，请重试。')
+      if(!signal?.aborted) setError(e instanceof Error?e.message:'仓库操作失败，请重试。')
     } finally {
-      setBusy(undefined)
+      if(!signal?.aborted) setBusy(undefined)
     }
   }
-  // 进入页面只读取本地清单，不因反复切换导航向 GitHub 发请求。
-  useEffect(()=>{void update('load')},[])
-  // 分页和搜索只影响列表，已开启数与同步状态始终反映整个安装范围。
-  const items=data?.items??[]
-  const rows=items.filter(r=>matches(query,r.name))
-  // 搜索结果数量变化时限制当前页，防止最后一页变空。
-  const current=Math.min(page,Math.max(1,Math.ceil(rows.length/pageSize)))
+  // 取消旧查询，避免较慢的上一页覆盖最新搜索结果。
+  useEffect(()=>{
+    const controller=new AbortController()
+    setBusy('load')
+    const timer=window.setTimeout(()=>void update('load',undefined,controller.signal),query?250:0)
+    return ()=>{window.clearTimeout(timer);controller.abort()}
+  },[page,query])
+  const rows=data?.items??[]
   // 弹窗开启时错误在表单末尾显示，避免被遮罩挡住。
   const alert=error&&<Alert showIcon type="error" message={error}/>
   const rules=data?.rules??[]
@@ -74,7 +76,7 @@ export function Repositories({demo,readOnly,open}:{demo:boolean;readOnly:boolean
   return <section className="panel repositories">
     <div className="heading">
       <div>
-        <h2>GitHub 仓库{data&&<small>共 {items.length} 个 · 已开启 {items.filter(active).length} 个</small>}</h2>
+        <h2>GitHub 仓库{data&&<small>共 {data.count} 个 · 已开启 {data.active} 个</small>}</h2>
         <p className="muted">{demo?'演示模式仅模拟同步':'授权变更时自动同步，每 15 分钟定时同步，新仓库默认关闭审查'}
           {data?.synced_at?' · 上次同步 '+stamp(data.synced_at):' · 尚未同步'}</p>
       </div>
@@ -91,7 +93,7 @@ export function Repositories({demo,readOnly,open}:{demo:boolean;readOnly:boolean
       {/* 搜索条件变更后从首页展示，保留各仓库累计口径。 */}
       <div className="filters">
         <Input allowClear prefix={<MagnifyingGlass size={17}/>} aria-label="搜索仓库名称" placeholder="搜索仓库名称"
-          value={query} onChange={e=>{setQuery(e.target.value);setPage(1)}}/>
+          disabled={busy==='save'||busy==='refresh'} value={query} onChange={e=>{setQuery(e.target.value);setPage(1)}}/>
         <span className="muted">累计统计 · 点击仓库名查看 PR</span>
       </div>
       {/* 窄屏下通过同一组数据生成带标签的分组，避免左右滚动寻找配置按钮。 */}
@@ -107,9 +109,8 @@ export function Repositories({demo,readOnly,open}:{demo:boolean;readOnly:boolean
         </Tooltip>
         <span>操作</span>
       </div>
-      {!rows.length&&<Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={items.length?'未找到匹配的仓库':'请先在系统配置中设置 GitHub App，授权仓库后同步。'}/>}
-      {/* 后端返回完整列表，分页在搜索之后执行。 */}
-      {rows.slice((current-1)*pageSize,current*pageSize).map(r=><article key={r.id} className="repo-grid">
+      {!rows.length&&<Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={data.count?'未找到匹配的仓库':'请先在系统配置中设置 GitHub App，授权仓库后同步。'}/>}
+      {rows.map(r=><article key={r.id} className="repo-grid">
         <div className="repo-name">
           <button className="link" onClick={()=>open(r.name)}>{r.name}</button>
           <small>{count(r.prs)} 个 PR · {count(r.runs)} 轮审查</small>
@@ -137,7 +138,8 @@ export function Repositories({demo,readOnly,open}:{demo:boolean;readOnly:boolean
           setEdit(r);setCustom(!!r.rule_ids?.length);setError('');setNotice('')
         }}>配置</Button>
       </article>)}
-      <Pagination hideOnSinglePage showSizeChanger={false} current={current} pageSize={pageSize} total={rows.length} onChange={setPage}/>
+      <Pagination hideOnSinglePage showSizeChanger={false} current={data.page} disabled={!!busy}
+        pageSize={pageSize} total={data.total} onChange={setPage}/>
     </>}
     {/* 弹窗使用本地草稿，取消和请求失败均不影响列表中已生效的配置。 */}
     {edit&&<Modal open title={'仓库配置 · '+edit.name} okText="保存配置" confirmLoading={busy==='save'}

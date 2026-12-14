@@ -4,7 +4,7 @@ export const steps={preparing:'准备',fetching:'获取变更',analyzing:'代码
 // 轮次编号标识并行任务，详情抽屉使用平台 PR 主键。
 export type Job={
   id:number; pr_id:number; repo:string; number:number; title:string; head:string
-  stage:keyof typeof steps; completed:number; total:number; files:string[]
+  stage:keyof typeof steps|'deepening'; completed:number; total:number; files:string[]
   started_at:string; updated_at:string; rule_count:number
 }
 // 心跳由服务端判定是否超时，避免客户端时钟偏差导致误报。

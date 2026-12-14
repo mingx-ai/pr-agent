@@ -196,6 +196,7 @@ def installation_event(api, action, delivery, secret=b"secret"):
 
 
 def test_installation_resync(api, monkeypatch):
+    monkeypatch.delenv("REDIS_URL", raising=False)
     # 即使设置了允许列表、刚完成过同步，增删授权也应立即刷新。
     monkeypatch.setattr(main, "stored", lambda db: {"repositories":[A["name"]], "webhook_secret":"secret"})
     remote, calls = [A], []
@@ -233,3 +234,40 @@ def test_installation_sync_recovery(api, monkeypatch):
     repositories.synchronize(api.db, automatic=True)
     assert len(calls) == 1
     assert not api.get(URL).json()["items"][1]["authorized"]
+
+
+def test_inventory_metrics_only_for_current_page(api, monkeypatch):
+    with api.db.begin() as s:
+        for i in range(15):
+            s.add(repositories.Repository(name=f"Org/API_{i:02}", enabled=i % 2 == 0))
+        s.add(Pull(repo="org/api_14", number=1, id=1))
+        s.add(Run(pr_id=1, status="completed", tokens=500))
+    monkeypatch.setattr(repositories, "stored", lambda db: {"repositories":["Org/API_14"]})
+    response = api.get(URL, params={"page": 4, "q": "org/api_"}).json()
+    assert (response["page"], response["total"], response["count"], response["active"]) == (2, 15, 15, 1)
+    assert len(response["items"]) == 3
+    assert response["items"][-1]["tokens"] == 500
+    assert api.get(URL, params={"q":"%", "page":1}).json()["items"] == []
+    assert api.get(URL, params={"page":0}).status_code == 422
+    assert len(api.get(URL).json()["items"]) == 15
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_installation_event_submits_to_isolated_worker_and_keeps_recovery_flag(api, monkeypatch, available):
+    from kombu.exceptions import OperationalError
+    from app import worker
+
+    monkeypatch.setenv("REDIS_URL", "memory://")
+    calls = []
+
+    def submit(**options):
+        calls.append(options)
+        if not available:
+            raise OperationalError("connection unavailable")
+
+    monkeypatch.setattr(worker.sync_repositories, "apply_async", submit)
+    monkeypatch.setattr(github, "list_repositories", lambda *_: pytest.fail("API must not fetch the catalog"))
+    assert installation_event(api, "added", "queued").json()["status"] == "sync_requested"
+    assert calls == [dict(expires=60, retry=False)]
+    with api.db() as s:
+        assert s.get(repositories.SyncState, 1).attempted_at == ""

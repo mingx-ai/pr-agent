@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta
 
 from fastapi import HTTPException, Request
-from sqlalchemy import JSON, Column, ForeignKey, Integer, Text, func, select, update
+from sqlalchemy import JSON, Column, ForeignKey, Integer, Text, func, select, text, update
 
 from .db import Base, CHINA, Pull, Run, now
 
@@ -29,8 +29,9 @@ class Activity(Base):
 
 def heartbeat(db, when=None):
     with db.begin() as s:
-        # 首次上报插入，后续仅更新固定行，数据库不会逐次累积心跳记录。
-        s.merge(WorkerPulse(id=1, seen_at=when or now()))
+        # 多台审查 Worker 首次上报也只产生一条记录。
+        s.execute(text("INSERT INTO worker_pulse (id, seen_at) VALUES (1, :seen) "
+                       "ON CONFLICT (id) DO UPDATE SET seen_at = excluded.seen_at"), {"seen": when or now()})
 
 
 def report(db, run_id, stage, completed=0, total=0, files=()):

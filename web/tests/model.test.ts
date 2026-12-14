@@ -1,6 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {matches, unresolved} from '../src/model.ts'
+import {issueLocation, matches, unresolved} from '../src/model.ts'
+
+test('同号的新增行和删除行能区分，访客位置未确认时不显示', () => {
+  const row={path:'core.py',line:7}
+  assert.equal(issueLocation(row),'core.py:7')
+  assert.equal(issueLocation({...row,side:'LEFT'}),'core.py:7（删除行）')
+  assert.equal(issueLocation(undefined),'')
+})
 
 // 待复核仍需跟进，已接受的风险不进入待办总数。
 test('待处理口径与筛选一致', () => {
@@ -47,6 +54,7 @@ test('问题正文代替根行评，其他回复按时间保留且不误删同�
   const {root,replies}=issueThread(comments,{id:7,comment_id:2})
   assert.equal(root?.id,2)
   assert.deepEqual(replies.map(c=>c.id),[3,4])
+  assert.deepEqual(issueThread([...comments,{...row,id:1}],{id:7,comment_id:2}).replies.map(c=>c.id),[3,1,4])
   assert.equal(issueThread(comments,{id:7}).replies.length,3)
   assert.deepEqual(comments.map(c=>c.id),[4,2,3,1])
 })

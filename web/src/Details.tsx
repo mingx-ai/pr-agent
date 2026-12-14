@@ -4,7 +4,7 @@ import {apiFetch} from './session.ts'
 import {useEffect, useRef, useState, type ReactNode} from 'react'
 import {Alert, Button, Drawer, Empty, Input, Select, Tabs, Timeline} from 'antd'
 import {ArrowSquareOut, ChatCircleText, ClockCounterClockwise, GitCommit, LockSimple} from '@phosphor-icons/react'
-import {canRetry, commentText, decision, issueCounts, issueThread, levels, stages, statuses, types, type Dashboard, type Decision, type Detail, type PullSnapshot} from './model'
+import {canRetry, commentText, decision, issueCounts, issueLocation, issueThread, levels, stages, statuses, types, type Dashboard, type Decision, type Detail, type PullSnapshot} from './model'
 import {useIssueLocations} from './useIssueLocations'
 import {options, stamp} from './format'
 
@@ -79,12 +79,12 @@ export function PullDetail({data,id,close,open,reload}:Shared & {open:(id:number
   const {issues,runs,pr}=snapshot
   // 抽屉只使用当前 PR 的完整问题清单，不依赖列表分页结果。
   const counts=issueCounts(issues).get(pr.id)
-  // 只允许重试当前提交的失败任务，过期提交仍可查阅。
-  async function retry(id:number) {
+  // 失败任务从断点重试，部分完成的任务另起一轮补审。
+  async function retry(id:number,supplement:boolean) {
     // 期间禁用其他行的重试按钮，避免多轮同时入队。
     setBusy(id)
     setError('')
-    try {await post('runs/'+id+'/retry');await reload()}
+    try {await post('runs/'+id+(supplement?'/supplement':'/retry'));await reload()}
     catch(e){setError((e as Error).message)}
     finally{setBusy(undefined)}
   }
@@ -101,13 +101,14 @@ export function PullDetail({data,id,close,open,reload}:Shared & {open:(id:number
       <pre>{r.incomplete_files.join('\n')}</pre></details>}
     {!!r.files?.length&&<details><summary>涉及 {r.files.length} 个文件</summary><pre>{r.files.join('\n')}</pre></details>}
     {!data.readonly && !data.demo && canRetry(pr,r) &&
-      <Button loading={busy===r.id} disabled={busy!==undefined} onClick={()=>retry(r.id)}>重试审查</Button>}
+      <Button loading={busy===r.id} disabled={busy!==undefined} onClick={()=>retry(r.id,r.status==='partial')}>
+        {r.status==='partial'?'补审未覆盖文件':'重试审查'}</Button>}
   </article>)
   // 每条审查意见独立展示处理结果；GitHub 对话状态不参与修复判定。
   const findings=issues.map(i=><article key={i.id}>
     <div className="row"><span className={'pill '+i.severity}>{levels[i.severity]}</span>
       <button className="text-button" onClick={()=>open(i.id)}>{i.title}</button></div>
-    {(i.path||locations[i.id])&&<p className="muted">{i.path??locations[i.id]?.path}:{i.line??locations[i.id]?.line}</p>}
+    {(i.path||locations[i.id])&&<p className="muted">{issueLocation(i.path?i:locations[i.id])}</p>}
     <div className="row"><span className={'pill decision-state '+i.status}>{statuses[i.status]}</span>
       {i.thread_resolved?'对话已解决':'对话未解决'} · {i.comment_count??0} 条评论
       <button className="link" onClick={()=>open(i.id)}>{data.readonly?'查看详情':'处理详情'}</button></div>

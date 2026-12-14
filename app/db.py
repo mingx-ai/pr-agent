@@ -3,8 +3,10 @@ from datetime import datetime, timedelta, timezone
 from os import getenv
 
 from dotenv import load_dotenv
-from sqlalchemy import JSON, BigInteger, Boolean, Column, Float, ForeignKey, Integer, Text, UniqueConstraint, create_engine
+from sqlalchemy import (JSON, BigInteger, Boolean, Column, Float, ForeignKey, Index, Integer, Text,
+                        UniqueConstraint, create_engine, func, inspect)
 from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy.schema import CreateIndex
 
 # 入口服务和后台任务都导入本模块，因而能读取同一份本地环境配置。
 load_dotenv()
@@ -22,8 +24,16 @@ def connect(url=None):
     # 测试可传入独立数据库地址，避免写入日常使用的数据库。
     # 连接池借出连接前做存活检查，以便替换长时间空闲后断开的连接。
     engine = create_engine(url or getenv("DATABASE_URL", "sqlite:///mr-agent.db"), pool_pre_ping=True)
-    # create_all 只补建缺失的表，修改已有表的列仍需单独迁移。
-    Base.metadata.create_all(engine)
+    with engine.begin() as conn:
+        # API 和多个 Worker 可能同时启动。已有表不会被 create_all 补建索引。
+        if conn.dialect.name == "postgresql":
+            conn.exec_driver_sql("SELECT pg_advisory_xact_lock(2, 0)")
+        Base.metadata.create_all(conn)
+        # 旧记录全部来自新增行。使用常量默认值原地升级，不重建问题表或改写历史坐标。
+        if "side" not in {c["name"] for c in inspect(conn).get_columns("issues")}:
+            conn.exec_driver_sql("ALTER TABLE issues ADD COLUMN side TEXT NOT NULL DEFAULT 'RIGHT'")
+        for index in READ_INDEXES:
+            conn.execute(CreateIndex(index, if_not_exists=True))
     # 任务领取后会先提交事务，再访问 GitHub。保留已加载字段，
     # 使任务离开会话后仍能读取仓库名和提交号。
     return sessionmaker(engine, expire_on_commit=False)
@@ -79,11 +89,25 @@ class Run(Base):
     partial = Column(Boolean, default=False)
 
 
+class DispatchLease(Base):
+    """提交队列后、任务正式领取前的短期占位。进程退出或消息丢失后可重新投递。"""
+    __tablename__ = "dispatch_leases"
+    run_id = Column(ForeignKey("review_runs.id"), primary_key=True)
+    expires_at = Column(Text, nullable=False)
+
+
 class ReviewCoverage(Base):
     """仅在部分完成时保存未覆盖路径。独立建表，旧轮次无记录时仍回退全量。"""
     __tablename__ = "review_coverage"
     run_id = Column(ForeignKey("review_runs.id"), primary_key=True)
     incomplete_files = Column(JSON, nullable=False)
+
+
+class ReviewFragments(Base):
+    """仅保存补审文件和已校验分片的指纹及分片预留长度，不保存代码或模型回复。"""
+    __tablename__ = "review_fragments"
+    run_id = Column(ForeignKey("review_runs.id"), primary_key=True)
+    completed = Column(JSON, nullable=False)
 
 
 class ReviewBatch(Base):
@@ -104,6 +128,7 @@ class Issue(Base):
     # 重命名和插入代码都可能改变定位信息，问题本身的 ID 保持不变。
     path = Column(Text)
     line = Column(Integer)
+    side = Column(Text, nullable=False, server_default="RIGHT")
     # 两处代码可能命中相同规则，复核时还要结合行号和代码片段区分。
     snippet = Column(Text)
     rule = Column(Text)
@@ -137,6 +162,15 @@ class Comment(Base):
     created_at = Column(Text, default=now)
 
 
+class CommentVersion(Base):
+    # 评论删除后只保留版本，避免晚到的编辑重建正文。根评论与讨论状态各自排序。
+    __tablename__ = "comment_versions"
+    comment_id = Column(BigInteger, primary_key=True, autoincrement=False)
+    thread = Column(Boolean, primary_key=True)
+    source_time = Column(Text, nullable=False)
+    action = Column(Text, nullable=False)
+
+
 class History(Base):
     # 人工决定和自动验证保留时间线，即使问题重新打开也不覆盖历史。
     __tablename__ = "issue_history"
@@ -158,6 +192,16 @@ class Event(Base):
     action = Column(Text)
     status = Column(Text)
     created_at = Column(Text, default=now)
+
+
+# 查询的第二排序键用于并列时间戳下的稳定分页。状态轮询只关心已结束轮次。
+READ_INDEXES = (
+    Index("ix_review_runs_latest", Run.finished_at.desc(), Run.id.desc(),
+          postgresql_where=Run.finished_at.is_not(None), sqlite_where=Run.finished_at.is_not(None)),
+    Index("ix_pulls_recent", Pull.updated_at.desc(), Pull.id.desc()),
+    Index("ix_pulls_repo_recent", func.lower(Pull.repo), Pull.updated_at.desc(), Pull.id.desc()),
+    Index("ix_events_recent", Event.created_at.desc(), Event.id.desc()),
+)
 
 
 def change(s, issue, status, reason):

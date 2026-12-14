@@ -136,3 +136,55 @@ def test_logs_only_filter_recent_events_and_clamp_last_page(portal):
     assert recent["events"][-1]["id"] == "test-000"
     old = portal.get(URL, params={"tab": "events", "q": "private-delivery"}, auth=AUTH).json()
     assert old["total"] == 0
+
+
+def test_pr_page_limits_history_before_aggregation(portal):
+    from sqlalchemy import event
+    queries = []
+
+    def capture(conn, cursor, statement, params, context, many):
+        if 'review_runs' in statement:
+            queries.append(statement)
+
+    event.listen(portal.db.kw["bind"], "before_cursor_execute", capture)
+    last = portal.get(URL, params={"tab": "prs", "page": 2}).json()
+    assert last["total"] == 14 and [p["stage"] for p in last["prs"]] == ["completed"] * 2
+    assert len(queries) == 1 and "review_runs.pr_id IN" in queries[0]
+    queries.clear()
+    assert not portal.get(URL, params={"tab": "prs", "q": "no-match"}).json()["prs"]
+    assert not queries
+
+
+def test_stage_filter_before_page_including_pr_without_current_run(portal):
+    with portal.db.begin() as s:
+        s.get(Run, 1).status = "failed"
+        s.get(Pull, 14).head = "unreviewed"
+    first = portal.get(URL, params={"tab": "prs"}).json()
+    assert first["prs"][0]["stage"] is None
+    failed = portal.get(URL, params={"tab": "prs", "stage": "failed"}).json()
+    assert failed["total"] == 1 and failed["prs"][0]["id"] == 1
+    params = dict(tab="prs", stage="failed", repo="team/mobile", status="open", q="#1")
+    assert portal.get(URL, params=params).json()["prs"] == failed["prs"]
+    assert portal.get(URL, params={**params, "repo": "team/api"}).json()["total"] == 0
+
+
+def test_index_upgrade_on_existing_data(tmp_path):
+    from sqlalchemy import inspect, text
+    url = "sqlite:///" + str(tmp_path/"old.db")
+    db = connect(url)
+    with db.begin() as s:
+        s.add(Pull(id=1, repo="team/demo", number=1))
+        s.add(Run(id=1, pr_id=1, finished_at="2026-01-01"))
+        s.add(Issue(id=1, pr_id=1, line=16))
+        s.flush()
+        s.execute(text("ALTER TABLE issues DROP COLUMN side"))
+        s.execute(text("DROP INDEX IF EXISTS ix_review_runs_latest"))
+    db.kw["bind"].dispose()
+    for _ in range(2):
+        db = connect(url)
+        indexes = inspect(db.kw["bind"]).get_indexes("review_runs")
+        assert any(i["column_names"] == ["finished_at", "id"] for i in indexes)
+        with db() as s:
+            assert s.get(Run, 1).finished_at == "2026-01-01"
+            issue = s.get(Issue, 1)
+            assert (issue.side, issue.line) == ("RIGHT", 16)

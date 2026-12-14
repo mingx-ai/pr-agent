@@ -25,13 +25,15 @@ services:
     build: .
     environment:
       DATABASE_URL: &database postgresql+psycopg://mr:${POSTGRES_PASSWORD}@db/mr
+      REDIS_URL: &broker redis://redis:6379/0
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?请设置管理密码}
       <<: &settings
-        # 首次保存前可从旧部署导入配置。API 与 Worker 必须共用加密密钥。
-        SETTINGS_ENCRYPTION_KEY: ${SETTINGS_ENCRYPTION_KEY:-}
-        GITHUB_APP_ID: ${GITHUB_APP_ID:-}
-        GITHUB_BOT_LOGIN: ${GITHUB_BOT_LOGIN:-}
-        GITHUB_PRIVATE_KEY_PATH: /run/secrets/github_key
+        <<: &github
+          # 首次保存前可从旧部署导入配置。API 与 Worker 必须共用加密密钥。
+          SETTINGS_ENCRYPTION_KEY: ${SETTINGS_ENCRYPTION_KEY:-}
+          GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+          GITHUB_BOT_LOGIN: ${GITHUB_BOT_LOGIN:-}
+          GITHUB_PRIVATE_KEY_PATH: /run/secrets/github_key
         AI_BASE_URL: ${AI_BASE_URL:-}
         AI_API_KEY: ${AI_API_KEY:-}
         AI_MODEL: ${AI_MODEL:-}
@@ -47,15 +49,40 @@ services:
       retries: 10
   worker:
     image: mr-agent:local
-    command: celery -A app.worker:celery worker -B -s /tmp/mr-beat --concurrency=2 -l INFO
+    command: celery -A app.worker:celery worker -Q reviews --concurrency=2 -l INFO
     environment:
       DATABASE_URL: *database
-      REDIS_URL: redis://redis:6379/0
+      REDIS_URL: *broker
+      WORKER_ROLE: reviews
       <<: *settings
     secrets: [github_key]
-    depends_on:
+    depends_on: &ready
       api: {condition: service_healthy}
       redis: {condition: service_healthy}
+  dispatcher:
+    image: mr-agent:local
+    command: celery -A app.worker:celery worker -Q dispatch --concurrency=1 -l INFO
+    environment:
+      DATABASE_URL: *database
+      REDIS_URL: *broker
+      WORKER_ROLE: dispatch
+    depends_on: *ready
+  repository-worker:
+    image: mr-agent:local
+    command: celery -A app.worker:celery worker -Q repositories --concurrency=1 -l INFO
+    environment:
+      DATABASE_URL: *database
+      REDIS_URL: *broker
+      WORKER_ROLE: repositories
+      <<: *github
+    secrets: [github_key]
+    depends_on: *ready
+  beat:
+    image: mr-agent:local
+    command: celery -A app.worker:celery beat -s /tmp/mr-beat -l INFO
+    environment:
+      REDIS_URL: *broker
+    depends_on: *ready
 volumes:
   data:
 secrets:

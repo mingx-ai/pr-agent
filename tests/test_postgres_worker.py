@@ -151,3 +151,91 @@ def test_celery_duplicate_claim_and_concurrent_publication_retry(api, monkeypatc
     run, = view["runs"]
     assert run["status"] == "completed" and run["tokens"] == 12
     assert len(git.published) == len(view["issues"]) == len(view["comments"]) == 1
+
+
+def test_simultaneous_dispatch_does_not_duplicate_messages(api):
+    from app.db import DispatchLease
+    post(api)
+    sent = []
+    ready = Barrier(2, timeout=10)
+    def dispatch():
+        ready.wait()
+        worker.dispatch(api.db, sent.append)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(dispatch) for _ in range(2)]
+        for future in futures:
+            future.result()
+    assert sent == [1]
+    pipeline.process(api.db, 1, FakeGitHub(), model)
+    with api.db() as s:
+        assert s.get(DispatchLease, 1) is None
+
+
+def test_paginated_current_runs_postgres(api):
+    from app.db import Pull, Run
+    with api.db.begin() as s:
+        s.add_all(Pull(id=i, repo="team/demo", number=i, head="a") for i in range(1, 15))
+        s.flush()
+        s.add_all(Run(pr_id=i, head="a", status="failed" if i==1 else "completed") for i in range(1, 15))
+    url = "/api/dashboard/view?tab=prs"
+    page = api.get(url+"&page=2", auth=AUTH).json()
+    assert len(page["prs"]) == 2 and page["total"] == 14
+    assert api.get(url+"&stage=failed", auth=AUTH).json()["prs"][0]["id"] == 1
+    scoped = api.get(url+"&stage=failed&repo=team/demo&q=%231", auth=AUTH).json()
+    assert scoped["total"] == 1 and scoped["prs"][0]["id"] == 1
+
+
+def test_concurrent_supplement_and_comment_order(api):
+    from app.db import Comment, Issue, Run
+    from app.repositories import Repository
+    post(api)
+    git = FakeGitHub()
+    git.published = []
+    pipeline.process(api.db, 1, git, lambda *a: dict(model(*a), partial=True, incomplete_files=["search.py"]))
+    url = "/api/runs/1/supplement"
+    assert concurrent_requests(api, lambda c: c.post(url, auth=AUTH).status_code) == [202, 409]
+    with api.db.begin() as s:
+        assert s.query(Run).count() == 2 and s.query(Issue).one().side == "RIGHT"
+        s.add(Repository(name="team/repo", enabled=True))
+    page = api.get("/api/repositories?page=1", auth=AUTH).json()
+    assert page["active"] == 1 and page["items"][0]["runs"] == 2
+
+    order = iter(["01", "02"])
+    def edit(client):
+        second = next(order)
+        comment = dict(id=89, in_reply_to_id=88, user={"login":"test"}, body=second,
+                       updated_at=f"2026-01-02T10:00:{second}Z")
+        return post(client, "change"+second, "edited", event="pull_request_review_comment",
+                    comment=comment).status_code
+    assert concurrent_requests(api, edit) == [202, 202]
+    with api.db() as s:
+        assert s.get(Comment, 89).body == "02"
+
+
+def test_concurrent_upgrade_preserves_old_issue_and_recreates_index(api):
+    from app.db import Issue, Pull
+    from sqlalchemy import inspect, text
+    with api.db.begin() as s:
+        s.add(Pull(id=1, repo="team/old", number=1))
+        s.flush()
+        s.add(Issue(id=1, pr_id=1, line=18))
+        s.flush()
+        # 仅修改该用例新建的独立 schema，模拟旧版本数据库。
+        s.execute(text("ALTER TABLE issues DROP COLUMN side"))
+        s.execute(text("DROP INDEX ix_review_runs_latest"))
+    ready = Barrier(2, timeout=10)
+    def upgrade():
+        ready.wait()
+        db = connect(api.db.kw["bind"].url)
+        try:
+            with db() as s:
+                issue = s.get(Issue, 1)
+                assert (issue.side, issue.line) == ("RIGHT", 18)
+            indexes = inspect(db.kw["bind"]).get_indexes("review_runs")
+            assert any(i["name"] == "ix_review_runs_latest" for i in indexes)
+        finally:
+            db.kw["bind"].dispose()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(upgrade) for _ in range(2)]
+        for future in futures:
+            future.result()

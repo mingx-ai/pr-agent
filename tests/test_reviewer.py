@@ -90,6 +90,8 @@ def test_incremental_intersection(model):
     ("@@ -8,2 +8 @@\n-guard()\n risky(x)", "@@ -7,0 +8 @@\n+risky(x)"),
     ("@@ -8,2 +8,2 @@\n-guard()\n risky(x)\n+other()", "@@ -7,0 +8,2 @@\n+risky(x)\n+other()"),
     ("@@ -7,2 +7,2 @@\n-guard()\n+pass\n risky(x)", "@@ -7,0 +8 @@\n+risky(x)"),
+    # 保护条件恢复为基线的 pass，另一处也新增同名 pass。必须按坐标判断编辑块能否定位。
+    ("@@ -7,2 +7,3 @@\n-guard()\n+pass\n risky(x)\n+pass", "@@ -7,0 +8,2 @@\n+risky(x)\n+pass"),
 ])
 def test_removed_guard_rechecks_remaining_pr_lines(model, patch, full):
     # 已修复的问题不在 previous 中。删掉保护后，旧调用仍是 PR 新增行。
@@ -98,15 +100,41 @@ def test_removed_guard_rechecks_remaining_pr_lines(model, patch, full):
     result = reviewer.review([current], [], [dict(FILE, patch=patch)])
     assert result["issues"] == [ISSUE] and not result["partial"]
     assert "+[8] risky(x)" in model[1][0]
+    assert json.loads(model[1][0])[0]["removed_since"] == ["guard()"]
 
 
 @pytest.mark.parametrize("incremental", [False, True])
-def test_pr_with_only_deletions_is_not_a_complete_review(model, incremental):
+def test_pr_with_only_deletions_uses_verified_left_side(model, incremental):
     deletion = dict(FILE, patch="@@ -8 +7,0 @@\n-guard()")
+    removed = dict(ISSUE, side="LEFT", snippet="guard()")
+    model[0]["issues"] = [removed]
     result = reviewer.review([deletion], [], [deletion] if incremental else None)
-    assert result["partial"] and not model[1]
+    assert not result["partial"] and result["issues"] == [removed]
+    item, = json.loads(model[1][0])
+    assert item["deleted"] == [8] and not item["reportable"] and "-[8] guard()" in item["patch"]
     # 撤回 PR 新增的整个文件已恢复基线，无需为它报告覆盖缺口。
     assert not reviewer.review([], [], [deletion])["partial"]
+    assert len(model[1]) == 1
+
+
+def test_same_number_on_both_sides_cannot_exchange_evidence(model):
+    file = dict(FILE, patch="@@ -2 +1,0 @@\n-guard()\n@@ -3,0 +2 @@\n+risky(x)")
+    left = dict(ISSUE, line=2, side="LEFT", snippet="guard()")
+    right = dict(ISSUE, line=2)
+    model[0]["issues"] = [dict(left, side="RIGHT"), dict(right, side="LEFT"), left, right]
+    result = reviewer.review([file], [], None)
+    assert result["partial"] and result["issues"] == [left, right]
+
+
+def test_left_issue_cannot_be_shifted_or_closed_by_unrelated_new_side_edit(model):
+    old = dict(OLD, side="LEFT", snippet="guard()")
+    delta = dict(FILE, patch="@@ -1,0 +1 @@\n+other()\n@@ -8 +9 @@\n-guard()\n+safe(x)")
+    assert reviewer.relocate([delta], old) == ("a.py", 8)
+    model[0]["checks"] = [FIX]
+    assert not reviewer.review([delta], [old], [delta])["checks"]
+    restored = dict(FILE, patch="@@ -7,0 +8 @@\n+guard()")
+    model[0]["checks"] = [dict(FIX, evidence="guard()")]
+    assert reviewer.review([], [old], [restored])["checks"][0]["verdict"] == "fixed"
 
 
 def test_reverted_pr_still_has_fix_evidence(model):
